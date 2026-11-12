@@ -59,6 +59,14 @@ from dolmos.constants import (
     VERBOSITY_TRACE_SETUP,
 )
 from dolmos.contract import CoverageReporter
+from dolmos.entropy import (
+    EntropyHooks,
+    EntropyReport,
+    EntropySearch,
+    TargetFunction,
+    TxEnv,
+    print_entropy_report,
+)
 from dolmos.env import init_env
 from dolmos.evm_version import (
     DEFAULT_EVM_VERSION,
@@ -635,6 +643,99 @@ def run_target_function(
         reset(solver)
 
 
+def get_target_functions(
+    inv_ctx: InvariantTestingContext, ex: Exec, addr: Address
+) -> list[tuple[str, dict, str, str]]:
+    """
+    The functions to call at a target address, as (contract name, abi, function
+    signature, selector), without duplicate selectors.
+
+    The ABI used to call the address is its own, or that of the implementation behind
+    a proxy or of the artifacts given by targetInterfaces() (halmos#553).
+    """
+    target_functions = []
+    seen_selectors = set()
+    for contract_name, contract_json in get_target_abis(inv_ctx, ex, addr):
+        abi = get_abi(contract_json)
+        for fun_sig, fun_selector in resolve_target_selectors(
+            inv_ctx, addr, contract_json
+        ):
+            if fun_selector not in seen_selectors:
+                seen_selectors.add(fun_selector)
+                target_functions.append((contract_name, abi, fun_sig, fun_selector))
+    return target_functions
+
+
+def get_view_functions(
+    inv_ctx: InvariantTestingContext, ex: Exec, addr: Address
+) -> list[tuple[str, dict, str, str]]:
+    """
+    The view and pure functions of a target address, which are not invariant targets
+    (--entropy-view), unless the target selectors of the address are given explicitly.
+    """
+    if inv_ctx.target_selectors.get(addr):
+        return []
+
+    excluded = inv_ctx.excluded_selectors.get(addr, frozenset())
+    functions = []
+    seen_selectors = set()
+    for contract_name, contract_json in get_target_abis(inv_ctx, ex, addr):
+        abi = get_abi(contract_json)
+        for fun_sig, fun_selector in contract_json["methodIdentifiers"].items():
+            if (
+                fun_selector in seen_selectors
+                or bytes.fromhex(fun_selector) in excluded
+            ):
+                continue
+            if abi[fun_sig]["stateMutability"] in ("view", "pure"):
+                seen_selectors.add(fun_selector)
+                functions.append((contract_name, abi, fun_sig, fun_selector))
+    return functions
+
+
+def mk_tx_env(
+    inv_ctx: InvariantTestingContext, ex: Exec, addr: Address
+) -> tuple[Address, Address, Word, BoolRef | None]:
+    """
+    Creates a symbolic tx.origin, msg.sender and msg.value for a transaction to the
+    given target address, and the constraint on msg.sender (None if unrestricted).
+    """
+    excluded_senders = inv_ctx.excluded_senders
+    # TODO: implement memoization
+    effective_target_senders = inv_ctx.target_senders - excluded_senders
+
+    # create a symbolic tx.origin
+    tx_origin = mk_addr(
+        f"dolmos_tx_origin_{id_str(addr)}_{uid()}_{ex.new_symbol_id():>02}"
+    )
+
+    # create a symbolic msg.sender
+    msg_sender = mk_addr(
+        f"dolmos_msg_sender_{id_str(addr)}_{uid()}_{ex.new_symbol_id():>02}"
+    )
+
+    # restrict msg.sender to the specified target senders.
+    # follow foundry's behavior where:
+    # - if effective_target_senders exist, consider them only.
+    # - if no effective_target_senders but excluded_senders exist, consider excluded_senders only.
+    # - otherwise, no restriction for sender.
+    msg_sender_cond = (
+        smt_or([msg_sender == target for target in effective_target_senders])
+        if effective_target_senders
+        else smt_and([msg_sender != excluded for excluded in excluded_senders])
+        if excluded_senders
+        else None
+    )
+
+    # create a symbolic msg.value
+    msg_value = BitVec(
+        f"dolmos_msg_value_{id_str(addr)}_{uid()}_{ex.new_symbol_id():>02}",
+        BitVecSort256,
+    )
+
+    return tx_origin, msg_sender, msg_value, msg_sender_cond
+
+
 def run_target_contract(
     ctx: ContractContext, ex: Exec, addr: Address
 ) -> Iterator[Exec]:
@@ -654,56 +755,17 @@ def run_target_contract(
     """
     args = ctx.args
     inv_ctx = ctx.inv_ctx
-    excluded_senders = inv_ctx.excluded_senders
-    # TODO: implement memoization
-    effective_target_senders = inv_ctx.target_senders - excluded_senders
-
-    # the ABI used to call the address: its own, or that of the implementation behind
-    # a proxy or of the artifacts given by targetInterfaces() (halmos#553)
-    target_functions = []
-    seen_selectors = set()
-    for contract_name, contract_json in get_target_abis(inv_ctx, ex, addr):
-        abi = get_abi(contract_json)
-        for fun_sig, fun_selector in resolve_target_selectors(
-            inv_ctx, addr, contract_json
-        ):
-            if fun_selector not in seen_selectors:
-                seen_selectors.add(fun_selector)
-                target_functions.append((contract_name, abi, fun_sig, fun_selector))
 
     # iterate over each function in the target contract
-    for contract_name, abi, fun_sig, fun_selector in target_functions:
+    for contract_name, abi, fun_sig, fun_selector in get_target_functions(
+        inv_ctx, ex, addr
+    ):
         fun_name = fun_sig.split("(")[0]
         fun_info = FunctionInfo(contract_name, fun_name, fun_sig, fun_selector)
 
         try:
-            # create a symbolic tx.origin
-            tx_origin = mk_addr(
-                f"dolmos_tx_origin_{id_str(addr)}_{uid()}_{ex.new_symbol_id():>02}"
-            )
-
-            # create a symbolic msg.sender
-            msg_sender = mk_addr(
-                f"dolmos_msg_sender_{id_str(addr)}_{uid()}_{ex.new_symbol_id():>02}"
-            )
-
-            # restrict msg.sender to the specified target senders.
-            # follow foundry's behavior where:
-            # - if effective_target_senders exist, consider them only.
-            # - if no effective_target_senders but excluded_senders exist, consider excluded_senders only.
-            # - otherwise, no restriction for sender.
-            msg_sender_cond = (
-                smt_or([msg_sender == target for target in effective_target_senders])
-                if effective_target_senders
-                else smt_and([msg_sender != excluded for excluded in excluded_senders])
-                if excluded_senders
-                else None
-            )
-
-            # create a symbolic msg.value
-            msg_value = BitVec(
-                f"dolmos_msg_value_{id_str(addr)}_{uid()}_{ex.new_symbol_id():>02}",
-                BitVecSort256,
+            tx_origin, msg_sender, msg_value, msg_sender_cond = mk_tx_env(
+                inv_ctx, ex, addr
             )
 
             yield from run_target_function(
@@ -2016,9 +2078,13 @@ def resolve_target_selectors(
             yield (fun_sig, fun_selector)
 
 
-def run_contract(ctx: ContractContext) -> list[TestResult]:
-    BuildOut().set_build_out(ctx.build_out_map)
+def run_setup(ctx: ContractContext) -> tuple[list[Exec], Solver | None]:
+    """
+    Deploys the test contract and runs setUp.
 
+    Returns the sliced setup states (none if setUp failed, after reporting the error),
+    and the solver of setUp, to be reset by the caller once the states are not needed.
+    """
     args = ctx.args
     setup_info = extract_setup(ctx)
     setup_solver = None
@@ -2041,6 +2107,8 @@ def run_contract(ctx: ContractContext) -> list[TestResult]:
         setup_exs = setup(setup_ctx)
         for setup_ex in setup_exs:
             setup_ex.path_slice()
+        return setup_exs, setup_solver
+
     except Exception as err:
         error(f"{setup_info.sig} failed: {type(err).__name__}: {err}")
         if args.debug:
@@ -2049,6 +2117,14 @@ def run_contract(ctx: ContractContext) -> list[TestResult]:
         # reset any remaining solver states from the default context
         reset(setup_solver)
 
+        return [], None
+
+
+def run_contract(ctx: ContractContext) -> list[TestResult]:
+    BuildOut().set_build_out(ctx.build_out_map)
+
+    setup_exs, setup_solver = run_setup(ctx)
+    if not setup_exs:
         return []
 
     # initialize the frontier and visited states using the initial setup states.
@@ -2065,6 +2141,77 @@ def run_contract(ctx: ContractContext) -> list[TestResult]:
     reset(setup_solver)
 
     return test_results
+
+
+def is_entropy_harness(contract_json: dict) -> bool:
+    """A test contract for the entropy search: it has a setUp function, or is a forge-std Test."""
+    method_identifiers = contract_json["methodIdentifiers"]
+    return "IS_TEST()" in method_identifiers or any(
+        sig == "setUp()" or sig.startswith("setUpSymbolic(")
+        for sig in method_identifiers
+    )
+
+
+def run_entropy_contract(ctx: ContractContext) -> EntropyReport | None:
+    """
+    Runs the entropy search (--entropy-search) from the setup states of a test contract,
+    over the invariant targets. No test function is run.
+    """
+    BuildOut().set_build_out(ctx.build_out_map)
+    args = ctx.args
+
+    setup_exs, setup_solver = run_setup(ctx)
+    if not setup_exs:
+        return None
+
+    try:
+        # the invariant testing context is read from the first setup state, as for tests
+        setup_ex = setup_exs[0]
+        ctx.set_invariant_testing_context(get_invariant_testing_context(ctx, setup_ex))
+        print_invariant_targets(ctx, setup_ex)
+        inv_ctx = ctx.inv_ctx
+
+        def target_functions(ex: Exec, addr: Address) -> list[TargetFunction]:
+            functions = [
+                (*target, False) for target in get_target_functions(inv_ctx, ex, addr)
+            ]
+            if args.entropy_view:
+                functions += [
+                    (*target, True) for target in get_view_functions(inv_ctx, ex, addr)
+                ]
+            return [
+                TargetFunction(
+                    addr,
+                    contract_name,
+                    abi,
+                    FunctionInfo(contract_name, sig.split("(")[0], sig, selector),
+                    view,
+                )
+                for contract_name, abi, sig, selector, view in functions
+            ]
+
+        hooks = EntropyHooks(
+            target_contracts=lambda ex: resolve_target_contracts(inv_ctx, ex),
+            target_functions=target_functions,
+            tx_env=lambda ex, addr: TxEnv(*mk_tx_env(inv_ctx, ex, addr)),
+        )
+
+        max_depth = (
+            args.invariant_depth if args.entropy_depth is None else args.entropy_depth
+        )
+        report = EntropySearch(args, ctx.name, hooks).run(setup_exs, max_depth)
+        print_entropy_report(report)
+        return report
+
+    except Exception as err:
+        error(f"entropy search failed: {type(err).__name__}: {err}")
+        if args.debug:
+            traceback.print_exc()
+        return None
+
+    finally:
+        # reset any remaining solver states from the default context
+        reset(setup_solver)
 
 
 def print_invariant_targets(ctx: ContractContext, ex: Exec):
@@ -2199,6 +2346,8 @@ class MainResult:
     exitcode: int
     # contract path -> list of test results
     test_results: dict[str, list[TestResult]] = None
+    # contract path -> entropy search report (--entropy-search)
+    entropy_results: dict[str, EntropyReport] = None
 
 
 def forge_build_supports(flag: str) -> bool:
@@ -2335,6 +2484,11 @@ def _main(_args=None) -> MainResult:
     total_found = 0
     test_results_map = {}
 
+    # --entropy-search: no tests are run, the test contracts are only set up
+    entropy_search = args.entropy_search
+    entropy_results_map = {} if entropy_search else None
+    entropy_failed = 0
+
     #
     # exit and signal handlers to avoid dropping json output
     #
@@ -2344,7 +2498,7 @@ def _main(_args=None) -> MainResult:
 
         ui.stop_status()
 
-        result = MainResult(exitcode, test_results_map)
+        result = MainResult(exitcode, test_results_map, entropy_results_map)
 
         if args.json_output:
             debug(f"Writing output to {args.json_output}")
@@ -2382,11 +2536,15 @@ def _main(_args=None) -> MainResult:
         _test_regex = test_regex(contract_args)
 
         methodIdentifiers = contract_json["methodIdentifiers"]
-        funsigs = [f for f in methodIdentifiers if re.search(_test_regex, f)]
+        if entropy_search:
+            if not is_entropy_harness(contract_json):
+                continue
+            funsigs = []
+        else:
+            funsigs = [f for f in methodIdentifiers if re.search(_test_regex, f)]
+            if not funsigs:
+                continue
         num_found = len(funsigs)
-
-        if num_found == 0:
-            continue
 
         contract_timer = NamedTimer("time")
 
@@ -2397,7 +2555,10 @@ def _main(_args=None) -> MainResult:
         libs = import_libs(build_out_map, creation_hexcode, linkReferences)
 
         contract_path = f"{get_source_path(contract_json, filename)}:{contract_name}"
-        print(f"\nRunning {num_found} tests for {contract_path}")
+        if entropy_search:
+            print(f"\nRunning the entropy search for {contract_path}")
+        else:
+            print(f"\nRunning {num_found} tests for {contract_path}")
 
         # Set the test contract address in DeployAddressMapper
         DeployAddressMapper().add_deployed_contract(hexify(FOUNDRY_TEST), contract_name)
@@ -2415,6 +2576,15 @@ def _main(_args=None) -> MainResult:
             libs=libs,
             build_out_map=build_out_map,
         )
+
+        if entropy_search:
+            report = run_entropy_contract(contract_ctx)
+            if report is None:
+                entropy_failed += 1
+            else:
+                entropy_results_map[contract_path] = report
+            print(f"Entropy search: {contract_timer.report()}")
+            continue
 
         test_results = run_contract(contract_ctx)
         num_passed = sum(r.exitcode == PASS for r in test_results)
@@ -2462,6 +2632,16 @@ def _main(_args=None) -> MainResult:
         with open(coverage_file, "w") as f:
             f.write(CoverageReporter().generate_lcov_report())
         print(f"Coverage report saved to: {coverage_file}")
+
+    if entropy_search:
+        if not entropy_results_map and not entropy_failed:
+            error(
+                "No test contract with a setUp function"
+                + f" (--match-contract '{contract_regex(args)}')"
+                + " for the entropy search"
+            )
+            return on_exit(1)
+        return on_exit(1 if entropy_failed else 0)
 
     if total_found == 0:
         error(

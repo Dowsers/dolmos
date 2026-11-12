@@ -57,6 +57,20 @@ All notable changes to dolmos are documented here. The format follows
   delegate when it is called, from Prague. With `--gas-model metered`, the call pays
   for the access to the delegate.
 
+- `--entropy-search`: without any test or property, explores the states reachable from
+  `setUp` with sequences of up to `--entropy-depth` transactions to the invariant
+  targets, and reports the state of minimal entropy: the fewest target functions that
+  can still be called without reverting, then the most restricted input domains of the
+  callable ones, measured in free bits (the value bits of the inputs outside the
+  backbone of their non-reverting paths, an upper bound of log2 of the domain size),
+  with a concrete witness sequence. Each symbolic state is measured in the concrete
+  state that minimizes its entropy (e.g. `setCap(0)` rather than `setCap(c)`), found by
+  counterexample-guided refinement of the ∃∀ problem; `--no-entropy-concrete` measures
+  the union of the concrete states instead. Options: `--entropy-objective
+  {lex,total,callable}`, `--entropy-inputs`, `--entropy-view`, `--entropy-beam`,
+  `--entropy-top`, `--entropy-solver-timeout`; the reports are in the JSON output
+  (`entropy_results`). See [docs/entropy-search.md](docs/entropy-search.md)
+
 ### Changed
 
 - `--gas-model metered`: a frame whose gas is symbolic makes one out-of-gas path

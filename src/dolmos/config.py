@@ -23,13 +23,17 @@ from dolmos.utils import parse_time
 internal = "internal"
 
 # groups
-debugging, solver_group, build, experimental, deprecated = (
+debugging, solver_group, build, entropy_group, experimental, deprecated = (
     "Debugging options",
     "Solver options",
     "Build options",
+    "Entropy search options",
     "Experimental options",
     "Deprecated options",
 )
+
+# inputs of a transaction that can be counted in its input domain (--entropy-inputs)
+ENTROPY_INPUTS = ("args", "sender", "value")
 
 
 class TraceEvent(Enum):
@@ -165,6 +169,27 @@ class ParseCSVInt(argparse.Action):
     @staticmethod
     def unparse(values: list[int]) -> str:
         return ",".join([str(v) for v in values])
+
+
+class ParseCSVEntropyInputs(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        values = ParseCSVEntropyInputs.parse(values)
+        setattr(namespace, self.dest, values)
+
+    @staticmethod
+    def parse(values: str) -> tuple[str, ...]:
+        # an empty list is ok: only the callable functions are counted
+        names = list(dict.fromkeys(parse_csv(values)))
+        if invalid := [x for x in names if x not in ENTROPY_INPUTS]:
+            valid = ", ".join(ENTROPY_INPUTS)
+            raise ValueError(
+                f"invalid entropy inputs: {', '.join(invalid)} (valid: {valid})"
+            )
+        return tuple(names)
+
+    @staticmethod
+    def unparse(values: tuple[str, ...]) -> str:
+        return ",".join(values)
 
 
 class ParseErrorCodes(argparse.Action):
@@ -747,6 +772,97 @@ class Config:
         global_default=0,
         metavar="K",
         group=solver_group,
+    )
+
+    ### Entropy search options
+
+    entropy_search: bool = arg(
+        help=(
+            "instead of running tests, explore the states reachable from setUp with "
+            "sequences of up to --entropy-depth transactions to the invariant targets, "
+            "and report the state of minimal entropy: the fewest target functions that "
+            "can still be called without reverting, and the most restricted input "
+            "domains for the callable ones. No test or property is needed"
+        ),
+        global_default=False,
+        group=entropy_group,
+    )
+
+    entropy_depth: int = arg(
+        help="max number of transactions from setUp in the entropy search (default: --invariant-depth)",
+        global_default=None,
+        metavar="MAX_DEPTH",
+        group=entropy_group,
+    )
+
+    entropy_objective: str = arg(
+        help=(
+            "order of the states: 'lex' minimizes the number of callable functions, then "
+            "the sum of the free input bits of the callable functions; 'total' minimizes "
+            "log2(sum over the callable functions of 2^free bits), the entropy of a "
+            "uniform choice of the next non-reverting transaction; 'callable' only counts "
+            "the callable functions (fastest, the input domains are not measured)"
+        ),
+        global_default="lex",
+        choices=["lex", "total", "callable"],
+        group=entropy_group,
+    )
+
+    entropy_concrete: bool = arg(
+        help=(
+            "measure each symbolic state in one of its concrete states (values of the "
+            "inputs of the previous transactions, symbolic setUp values, ...), chosen to "
+            "minimize the entropy, like the cap of setCap(c) that leaves nothing callable; "
+            "with --no-entropy-concrete, the union of its concrete states is measured "
+            "(faster, but a function counts as callable if it is in any of them)"
+        ),
+        global_default=True,
+        group=entropy_group,
+    )
+
+    entropy_view: bool = arg(
+        help="also measure the view and pure functions of the targets (they never extend the sequences)",
+        global_default=False,
+        group=entropy_group,
+    )
+
+    entropy_inputs: str = arg(
+        help=(
+            "inputs measured in the input domain of a function: 'args' (the calldata "
+            "arguments, by the value bits of their ABI type), 'sender' (msg.sender), "
+            "'value' (msg.value)"
+        ),
+        global_default=",".join(ENTROPY_INPUTS),
+        metavar="INPUT1,INPUT2,...",
+        action=ParseCSVEntropyInputs,
+        group=entropy_group,
+    )
+
+    entropy_beam: int = arg(
+        help="only extend the given number of lowest-entropy states at each depth (beam search); 0 means exhaustive",
+        global_default=0,
+        metavar="WIDTH",
+        group=entropy_group,
+    )
+
+    entropy_top: int = arg(
+        help="number of lowest-entropy states to report",
+        global_default=5,
+        metavar="N",
+        group=entropy_group,
+    )
+
+    entropy_solver_timeout: str = arg(
+        help=(
+            "timeout of each query of the entropy measure (callability, fixed input bits, "
+            "concrete states; a fifth of it for the quantified queries); an unknown "
+            "answer is counted as callable, or as a free bit, so the measure stays an "
+            "upper bound. Can specify a unit, e.g. '200ms', '5s', '2m'"
+        ),
+        global_default="5s",
+        metavar="TIMEOUT",
+        action=ParseTimeout,
+        group=entropy_group,
     )
 
     ### Experimental options
