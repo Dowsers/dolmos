@@ -70,6 +70,20 @@ All notable changes to dolmos are documented here. The format follows
   {lex,total,callable}`, `--entropy-inputs`, `--entropy-view`, `--entropy-beam`,
   `--entropy-top`, `--entropy-solver-timeout`; the reports are in the JSON output
   (`entropy_results`). See [docs/entropy-search.md](docs/entropy-search.md)
+- entropy search, actors: `--entropy-actors admin,alice=0x...` measures the rights of
+  each (actor, function) pair separately, plus anyone; the privileged rights of setUp
+  (callable by some actors only), the rights lost and gained, and the timeline of the
+  witness (the rights each transaction made the actors lose or gain) are reported;
+  `--entropy-objective privileges` looks for the sequence that strips the actors of
+  their privileges, and the rights gained since setUp (escalations) are reported with
+  their first sequence. `--entropy-auto-actors` also takes the target senders, the
+  labeled accounts (makeAddr) and the only senders of a function (an owner). The
+  senders are externally owned accounts: not address(0), not a contract (from Prague,
+  an account delegated with EIP-7702 is one)
+- entropy search, maximal setup: `--entropy-maxsetup` (`--maxsetup`) first looks for the
+  setup of maximal entropy (the values of the symbols of setUp that leave the most
+  rights callable, with the widest domains, possibly after `--entropy-maxsetup-depth`
+  transactions), which the search for the minimum starts from
 
 ### Changed
 
@@ -126,6 +140,9 @@ All notable changes to dolmos are documented here. The format follows
 - `--gas-model metered`: a `CREATE`, a `SELFDESTRUCT` or a `CALL` with value whose
   account has no balance yet no longer stops the path with `Z3 expression expected`.
   It happened as soon as the balance of the account had never been written.
+- invariant testing: `targetSender` and `excludeSender` with symbolic addresses, such as
+  those of `makeAddr`, no longer make dolmos ignore the whole invariant testing context
+  (target contracts and selectors included)
 
 ## [0.5.0] - 2026-12-04
 

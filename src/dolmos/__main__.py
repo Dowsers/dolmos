@@ -168,10 +168,12 @@ from dolmos.utils import (
     smt_or,
     uid,
     unbox_int,
+    z3_bv,
 )
 from dolmos.zfast import (
     BitVec,
     BoolRef,
+    Extract,
     Solver,
     ZeroExt,
     eq,
@@ -1805,6 +1807,17 @@ def abi_decode_FuzzSelector_array(
     return result
 
 
+def sender_address(item: Word) -> Address:
+    """
+    An address of targetSenders() or excludeSenders(): concrete, or symbolic, like
+    those of vm.addr (makeAddr), as a 160-bit term.
+    """
+    term = simplify(Extract(159, 0, z3_bv(item)))
+    if is_bv_value(term):
+        return con_addr(term.as_long())
+    return term
+
+
 def get_target_senders(ctx: ContractContext, setup_ex: Exec) -> frozenset[Address]:
     # function targetSenders() public view returns (address[] memory targetedSenders_)
     selector = "3e5e3c23"
@@ -1812,7 +1825,9 @@ def get_target_senders(ctx: ContractContext, setup_ex: Exec) -> frozenset[Addres
     fun_info = FunctionInfo(ctx.name, "funname", f"{funname}()", selector)
 
     returndata = execute_simple_getter(ctx, setup_ex, fun_info)
-    return frozenset(con_addr(item) for item in abi_decode_primitive_array(returndata))
+    return frozenset(
+        sender_address(item) for item in abi_decode_primitive_array(returndata)
+    )
 
 
 def get_excluded_senders(ctx: ContractContext, setup_ex: Exec) -> frozenset[Address]:
@@ -1822,7 +1837,9 @@ def get_excluded_senders(ctx: ContractContext, setup_ex: Exec) -> frozenset[Addr
     fun_info = FunctionInfo(ctx.name, "funname", f"{funname}()", selector)
 
     returndata = execute_simple_getter(ctx, setup_ex, fun_info)
-    return frozenset(con_addr(item) for item in abi_decode_primitive_array(returndata))
+    return frozenset(
+        sender_address(item) for item in abi_decode_primitive_array(returndata)
+    )
 
 
 def get_target_contracts(ctx: ContractContext, setup_ex: Exec) -> frozenset[Address]:
@@ -2194,6 +2211,7 @@ def run_entropy_contract(ctx: ContractContext) -> EntropyReport | None:
             target_contracts=lambda ex: resolve_target_contracts(inv_ctx, ex),
             target_functions=target_functions,
             tx_env=lambda ex, addr: TxEnv(*mk_tx_env(inv_ctx, ex, addr)),
+            target_senders=inv_ctx.target_senders - inv_ctx.excluded_senders,
         )
 
         max_depth = (

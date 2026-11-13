@@ -3,11 +3,24 @@ import json
 import math
 
 import pytest
-from z3 import ULE, ULT, BitVec, Extract, Or, Solver, sat
+from z3 import (
+    ULE,
+    ULT,
+    And,
+    BitVec,
+    BitVecVal,
+    Extract,
+    Or,
+    Solver,
+    ZeroExt,
+    sat,
+    unsat,
+)
 
 from dolmos.__main__ import _main
 from dolmos.config import (
     ConfigSource,
+    ParseCSVEntropyActors,
     ParseCSVEntropyInputs,
     arg_parser,
     default_config,
@@ -20,10 +33,14 @@ from dolmos.entropy import (
     StateEntropy,
     entropy_key,
     log2_sum_exp2,
+    max_key,
+    render_number,
     render_value,
+    setup_symbol_name,
     split,
     splittable,
     value_bits,
+    without_definitions,
 )
 
 #
@@ -422,3 +439,356 @@ def test_entropy_no_harness(dolmos_options):
     )
     assert result.exitcode != 0
     assert dataclasses.asdict(result)["entropy_results"] == {}
+
+
+#
+# actors
+#
+
+
+def test_parse_entropy_actors():
+    assert ParseCSVEntropyActors.parse("admin, ops=0x1234") == (
+        "admin",
+        "ops=0x0000000000000000000000000000000000001234",
+    )
+    assert ParseCSVEntropyActors.parse("") == ()
+    assert ParseCSVEntropyActors.unparse(("a", "b=0x01")) == "a,b=0x01"
+    for invalid in ("a=xyz", "a,a", "=0x1", "a=0x0", f"a={hex(2**160)}"):
+        with pytest.raises(ValueError):
+            ParseCSVEntropyActors.parse(invalid)
+
+
+def test_actor_options():
+    config = default_config()
+    assert config.entropy_actors == ()
+    assert config.entropy_auto_actors is False
+    assert config.entropy_maxsetup is False
+    assert config.entropy_maxsetup_depth == 0
+
+    args = arg_parser().parse_args(
+        [
+            "--entropy-actors",
+            "admin,alice",
+            "--maxsetup",
+            "--entropy-maxsetup-depth",
+            "2",
+        ]
+    )
+    config = default_config().with_overrides(ConfigSource.command_line, **vars(args))
+    assert config.entropy_actors == ("admin", "alice")
+    assert config.entropy_maxsetup is True
+    assert config.entropy_maxsetup_depth == 2
+
+
+def test_without_definitions():
+    sender, amount, balance = (
+        BitVec("sender", 160),
+        BitVec("amount", 256),
+        BitVec("b", 256),
+    )
+    admin = BitVec("admin", 160)
+    formula = And(sender == admin, ULE(amount, balance))
+
+    # the sender is defined by the actor: substituted, the condition remains
+    result = without_definitions(formula, lambda v: v.eq(sender))
+    s = Solver()
+    s.add(result != ULE(amount, balance))
+    assert s.check() == unsat
+
+    # protected variables are kept
+    assert without_definitions(formula, lambda v: False).eq(formula)
+
+
+def test_max_key():
+    narrow = mk_state(1, 300)
+    wide = mk_state(2, 10, depth=0)
+    deep = mk_state(2, 10, depth=2)
+    ordered = sorted(
+        [narrow, deep, wide], key=lambda s: max_key(s, "lex"), reverse=True
+    )
+    # the most callable first, then the most free bits, then the shortest sequence
+    assert ordered == [wide, deep, narrow]
+
+
+def test_setup_symbols():
+    assert setup_symbol_name("dolmos_cap_uint256_1fdba55_02") == ("cap", "uint256")
+    assert setup_symbol_name("dolmos_paused_bool_4c2c253_01") == ("paused", "bool")
+    assert setup_symbol_name("dolmos_block_timestamp_depth1_7") is None
+    assert setup_symbol_name("dolmos_msg_sender_0xcccc_1_02") is None
+    assert setup_symbol_name("p_amount_uint256_1_02") is None
+    assert render_number(42) == "42"
+    assert render_number(2**255) == "2**255"
+    assert render_number(2**256 - 1) == "2**256-1"
+    assert render_number(2**100 + 3) == hex(2**100 + 3)
+
+
+def rights_of(state, actor: str) -> dict[str, str]:
+    return {f.function: f.status for f in state.functions if f.actor == actor}
+
+
+def short_rights(rights: list[str]) -> list[str]:
+    """admin:Vault@0xcccc0002::pause() -> admin:pause()"""
+    return sorted(f"{r.partition(':')[0]}:{r.rpartition('::')[2]}" for r in rights)
+
+
+def test_actors_vault(dolmos_options):
+    report = run_entropy(
+        "VaultActorsTest",
+        dolmos_options,
+        "--entropy-depth",
+        "1",
+        "--entropy-actors",
+        "admin,alice",
+        "--entropy-objective",
+        "privileges",
+    )
+    assert [(a.name, a.source) for a in report.actors] == [
+        ("admin", "option"),
+        ("alice", "option"),
+        ("anyone", "any other sender"),
+    ]
+    assert short_rights(report.privileged) == [
+        "admin:pause()",
+        "admin:renounceAdmin()",
+        "admin:setFee(uint8)",
+        "admin:transferAdmin(address)",
+        "admin:unpause()",
+    ]
+
+    # the setUp state: each (actor, function) right is measured; the sender of a named
+    # actor is not part of its domain
+    setup = report.per_depth[0]
+    assert setup.targets == 6 * 3
+    assert setup.privileges == 5
+    deposit = {f.actor: f for f in setup.functions if f.function == "deposit(uint64)"}
+    assert deposit["alice"].free_bits == 64
+    assert deposit["anyone"].free_bits == 64 + 160
+
+    # renounceAdmin() by the admin: all the privileges are lost, deposit() stays
+    best = report.best[0]
+    assert (best.depth, best.privileges, best.callable) == (1, 0, 3)
+    assert best.witness[0].startswith("Vault@") and "by admin" in best.witness[0]
+    assert short_rights(best.lost) == short_rights(report.privileged)
+    [step] = best.timeline
+    assert short_rights(step.lost) == short_rights(report.privileged)
+
+
+def test_actors_desk_progressive(dolmos_options):
+    # targetSender(admin), targetSender(alice): the senders are the actors, no anyone
+    report = run_entropy(
+        "DeskActorsTest",
+        dolmos_options,
+        "--entropy-depth",
+        "2",
+        "--entropy-actors",
+        "admin,alice",
+        "--entropy-objective",
+        "privileges",
+    )
+    assert [a.name for a in report.actors] == ["admin", "alice"]
+
+    # revokeOperator(alice), then renounceAdmin(): the actors lose their rights one
+    # transaction at a time
+    best = report.best[0]
+    assert (best.depth, best.privileges, best.callable) == (2, 0, 0)
+    assert "revokeOperator(account=alice) by admin" in best.witness[0]
+    assert "renounceAdmin() by admin" in best.witness[1]
+    first, second = best.timeline
+    assert short_rights(first.lost) == ["alice:setPrice(uint256)"]
+    assert short_rights(second.lost) == [
+        "admin:renounceAdmin()",
+        "admin:revokeOperator(address)",
+    ]
+    # the witness is readable: no delays
+    assert all("(+" not in line for line in best.witness)
+
+
+def test_actors_address(dolmos_options):
+    # Lock(owner = 0x1234), without labels: the actor is given by its address
+    report = run_entropy(
+        "LockEntropyTest",
+        dolmos_options,
+        "--entropy-depth",
+        "1",
+        "--entropy-actors",
+        "owner=0x1234",
+    )
+    assert report.actors[0].name == "owner"
+    assert report.actors[0].address == "0x1234"
+    best = report.best[0]
+    assert best.callable == 0
+    assert "lock() by owner" in best.witness[0]
+
+
+def test_actors_unknown_label(dolmos_options):
+    result = _main(
+        ["--root", "tests/entropy", "--contract", "VaultActorsTest", "--entropy-search"]
+        + ["--entropy-depth", "0", "--entropy-actors", "bob"]
+        + dolmos_options.split()
+    )
+    assert result.exitcode != 0
+
+
+def test_auto_actors(dolmos_options):
+    # the owner is the test contract, which deployed Stepper: detected
+    report = run_entropy(
+        "StepperActorsTest",
+        dolmos_options,
+        "--entropy-depth",
+        "1",
+        "--entropy-auto-actors",
+        "--entropy-objective",
+        "privileges",
+    )
+    owner = report.actors[0]
+    assert (owner.name, owner.source) == ("StepperActorsTest", "auto")
+    assert short_rights(report.privileged) == [
+        "StepperActorsTest:renounceOwnership()",
+        "StepperActorsTest:setStep(uint256)",
+    ]
+    best = report.best[0]
+    assert best.privileges == 0
+    assert "renounceOwnership() by StepperActorsTest" in best.witness[0]
+
+
+def test_actors_escalation(dolmos_options):
+    report = run_entropy(
+        "MinterActorsTest",
+        dolmos_options,
+        "--entropy-depth",
+        "1",
+        "--entropy-actors",
+        "admin",
+    )
+    escalations = {
+        r.rpartition("::")[2]: e
+        for e in report.escalations
+        if (r := e.right).startswith("anyone:")
+    }
+    # openMint() by the admin: anyone can mint
+    mint = escalations["mint(uint64)"]
+    assert mint.depth == 1
+    assert "openMint() by admin" in mint.witness[0]
+
+
+def test_actors_delegated_account(dolmos_options):
+    # from Prague, alice delegates her account (EIP-7702): she is still an externally
+    # owned account, a labeled actor who can renounce
+    options = ["--entropy-depth", "1", "--entropy-auto-actors"]
+    options += ["--entropy-objective", "privileges"]
+    report = run_entropy(
+        "DelegatedOwnerTest", dolmos_options, *options, "--evm-version", "prague"
+    )
+    assert [(a.name, a.source) for a in report.actors] == [
+        ("alice", "label"),
+        ("anyone", "any other sender"),
+    ]
+    assert short_rights(report.privileged) == ["alice:renounceOwnership()"]
+    best = report.best[0]
+    assert (best.depth, best.callable, best.privileges) == (1, 0, 0)
+    assert "renounceOwnership() by alice" in best.witness[0]
+
+    # before Prague, her account is a contract: it sends no transaction
+    report = run_entropy(
+        "DelegatedOwnerTest", dolmos_options, *options, "--evm-version", "cancun"
+    )
+    assert report.actors == []
+    assert report.per_depth[0].callable == 0
+
+
+#
+# maximal setup
+#
+
+
+def test_maxsetup(dolmos_options):
+    report = run_entropy(
+        "PoolMaxSetupTest",
+        dolmos_options,
+        "--entropy-depth",
+        "1",
+        "--maxsetup",
+        "--entropy-actors",
+        "admin,alice",
+        "--entropy-objective",
+        "privileges",
+    )
+    # not paused (deposit() and pause() rather than unpause() only), the widest cap
+    maxsetup = report.maxsetup
+    assert maxsetup is not None and maxsetup.depth == 0
+    assert "paused=false" in report.setup_values
+    assert rights_of(maxsetup, "admin") == {
+        "deposit(uint256)": CALLABLE,
+        "pause()": CALLABLE,
+        "renounceAdmin()": CALLABLE,
+        "unpause()": NOT_CALLABLE,
+    }
+    deposit = {
+        f.actor: f for f in maxsetup.functions if f.function == "deposit(uint256)"
+    }
+    assert deposit["admin"].free_bits == 256
+
+    # the search starts from it: the admin renounces
+    best = report.best[0]
+    assert (best.depth, best.privileges) == (1, 0)
+    assert "renounceAdmin() by admin" in best.witness[0]
+
+
+def test_maxsetup_depth(dolmos_options):
+    report = run_entropy(
+        "Gate2MaxSetupTest",
+        dolmos_options,
+        "--entropy-depth",
+        "1",
+        "--maxsetup",
+        "--entropy-maxsetup-depth",
+        "1",
+        "--entropy-actors",
+        "admin",
+        "--entropy-objective",
+        "privileges",
+    )
+    # the maximal setup is open() by the admin: enter() opens for everyone
+    maxsetup = report.maxsetup
+    assert maxsetup.depth == 1
+    assert "open() by admin" in maxsetup.witness[0]
+    assert maxsetup.callable == 3
+
+    # then close() by the admin, counted from the maximal setup
+    best = report.best[0]
+    assert (best.depth, best.setup_steps, best.privileges) == (1, 1, 0)
+    assert "open() by admin" in best.witness[0]
+    assert "close() by admin" in best.witness[1]
+
+
+def test_maxsetup_json(dolmos_options, tmp_path):
+    json_path = tmp_path / "entropy.json"
+    run_entropy(
+        "PoolMaxSetupTest",
+        dolmos_options,
+        "--entropy-depth",
+        "0",
+        "--maxsetup",
+        "--entropy-actors",
+        "admin",
+        "--json-output",
+        str(json_path),
+    )
+    with open(json_path) as f:
+        [report] = json.load(f)["entropy_results"].values()
+    assert report["maxsetup"]["callable"] >= 3
+    assert "paused=false" in report["setup_values"]
+    assert [a["name"] for a in report["actors"]] == ["admin", "anyone"]
+
+
+def test_sender_address():
+    from dolmos.__main__ import sender_address
+    from dolmos.cheatcodes import f_vmaddr
+
+    # concrete: as before
+    assert sender_address(BitVecVal(0xBEEF, 256)).eq(BitVecVal(0xBEEF, 160))
+
+    # symbolic (makeAddr): a 160-bit term, no longer an error that drops the targets
+    addr = f_vmaddr(BitVecVal(42, 256))
+    word = ZeroExt(96, addr)
+    assert sender_address(word).eq(addr)

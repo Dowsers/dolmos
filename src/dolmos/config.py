@@ -192,6 +192,39 @@ class ParseCSVEntropyInputs(argparse.Action):
         return ",".join(values)
 
 
+class ParseCSVEntropyActors(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        values = ParseCSVEntropyActors.parse(values)
+        setattr(namespace, self.dest, values)
+
+    @staticmethod
+    def parse(values: str) -> tuple[str, ...]:
+        """NAME or NAME=ADDRESS entries, normalized as NAME or NAME=0x<hex>"""
+        actors = []
+        for entry in parse_csv(values):
+            name, sep, address = (x.strip() for x in entry.partition("="))
+            if not name or ":" in name or "=" in address:
+                raise ValueError(f"invalid actor: {entry!r} (expected NAME[=ADDRESS])")
+            if sep:
+                try:
+                    value = int(address, 16)
+                except ValueError:
+                    value = 0
+                if not 0 < value < 2**160:
+                    raise ValueError(f"invalid address for actor {name}: {address!r}")
+                actors.append(f"{name}=0x{value:040x}")
+            else:
+                actors.append(name)
+        names = [a.partition("=")[0] for a in actors]
+        if len(set(names)) != len(names):
+            raise ValueError(f"duplicate actor names: {values!r}")
+        return tuple(actors)
+
+    @staticmethod
+    def unparse(values: tuple[str, ...]) -> str:
+        return ",".join(values)
+
+
 class ParseErrorCodes(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         values = ParseErrorCodes.parse(values)
@@ -801,10 +834,13 @@ class Config:
             "the sum of the free input bits of the callable functions; 'total' minimizes "
             "log2(sum over the callable functions of 2^free bits), the entropy of a "
             "uniform choice of the next non-reverting transaction; 'callable' only counts "
-            "the callable functions (fastest, the input domains are not measured)"
+            "the callable functions (fastest, the input domains are not measured); "
+            "'privileges' minimizes the privileged rights of setUp the actors still hold "
+            "(rights of some actors only, like the admin's), then as 'lex'. With actors, "
+            "the rights of each (actor, function) pair are counted"
         ),
         global_default="lex",
-        choices=["lex", "total", "callable"],
+        choices=["lex", "total", "callable", "privileges"],
         group=entropy_group,
     )
 
@@ -817,6 +853,50 @@ class Config:
             "(faster, but a function counts as callable if it is in any of them)"
         ),
         global_default=True,
+        group=entropy_group,
+    )
+
+    entropy_actors: str = arg(
+        help=(
+            "actors whose rights are measured separately, as NAME=ADDRESS, or NAME for "
+            "the address labeled NAME in setUp (vm.label, makeAddr); anyone stands for "
+            "every other sender"
+        ),
+        global_default="",
+        metavar="NAME[=ADDRESS],...",
+        action=ParseCSVEntropyActors,
+        group=entropy_group,
+    )
+
+    entropy_auto_actors: bool = arg(
+        help=(
+            "also take as actors the target senders, the labeled accounts of setUp "
+            "(vm.label, makeAddr), and the senders that are the only ones (at most 4) "
+            "allowed to call a target function after setUp, like an owner"
+        ),
+        global_default=False,
+        group=entropy_group,
+    )
+
+    entropy_maxsetup: bool = arg(
+        help=(
+            "first look for the setup of maximal entropy, with the most degrees of "
+            "freedom: the values of the symbols of setUp (svm.create*, vm.addr) that "
+            "leave the most rights callable, then the widest input domains, and the "
+            "search for the minimum starts from it, as the reference of the privileges"
+        ),
+        global_default=False,
+        extra_names=["--maxsetup"],
+        group=entropy_group,
+    )
+
+    entropy_maxsetup_depth: int = arg(
+        help=(
+            "the maximal setup can also be reached with up to this number of "
+            "transactions from setUp (like granting roles), which start the sequences"
+        ),
+        global_default=0,
+        metavar="DEPTH",
         group=entropy_group,
     )
 
