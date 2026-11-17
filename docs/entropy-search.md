@@ -13,6 +13,7 @@ an auction nobody can bid in anymore.
 - [Concrete states](#concrete-states)
 - [Actors](#actors)
 - [Maximal setup](#maximal-setup)
+- [Excluding functions](#excluding-functions)
 - [Options](#options)
 - [Limitations](#limitations)
 
@@ -238,6 +239,43 @@ states reachable with up to K transactions (granting roles, opening a market, ..
 which then start every sequence; the depths of the search count from the maximal
 setup, and the witnesses show `-- from the maximal setup --` after them.
 
+## Excluding functions
+
+Some functions make the minimum trivial, or are out of scope: `renounceOwnership()`
+strips the owner of every right at once. `--entropy-exclude` takes them out of the
+search: they are never called after `setUp` (neither by the sequences of the search,
+nor by those of the [maximal setup](#maximal-setup)), and they are not measured.
+`setUp` itself can still call them.
+
+Each entry is a name, a signature, either after a contract name, a pattern (`fnmatch`
+syntax), or a selector:
+
+| Entry | Excludes |
+|---|---|
+| `renounceOwnership` | every overload of `renounceOwnership`, in every target |
+| `transferOwnership(address)` | that signature only |
+| `Vault.setFee` | `setFee` of the `Vault` contracts only |
+| `renounce*`, `Vault.set*` | the matching names or signatures |
+| `0x715018a6` | the function with that selector |
+
+The exclusions are part of the configuration of the project, like any option: in
+`dolmos.toml` (a string, or a list), on a test contract (`/// @custom:dolmos
+--entropy-exclude ...`), or on the command line, which takes precedence:
+
+```toml
+[global]
+entropy-exclude = ["renounceOwnership", "transferOwnership(address)", "Vault.sweep*"]
+```
+
+```solidity
+/// @custom:dolmos --entropy-exclude renounceOwnership
+contract VaultEntropyTest is Test { ... }
+```
+
+The report lists the functions excluded, and a warning names the entries that match
+no target function (a typo would otherwise exclude nothing). For the invariant
+targets themselves, forge-std's `excludeSelector` still applies.
+
 ## Options
 
 | Option | Description |
@@ -248,6 +286,7 @@ setup, and the witnesses show `-- from the maximal setup --` after them.
 | `--entropy-concrete` / `--no-entropy-concrete` | measure a concrete state of each symbolic state, or their union (default: concrete) |
 | `--entropy-inputs args,sender,value` | inputs counted in the domains (default: all three; empty: only the callable functions count) |
 | `--entropy-actors NAME[=ADDRESS],...` | the actors whose rights are measured separately, besides anyone |
+| `--entropy-exclude FUNCTION,...` | functions never called after `setUp`, nor measured (see [Excluding functions](#excluding-functions)) |
 | `--entropy-auto-actors` | also take the target senders, the labeled accounts and the only senders of a function after `setUp` as actors |
 | `--entropy-maxsetup`, `--maxsetup` | start from the setup of maximal entropy |
 | `--entropy-maxsetup-depth K` | the maximal setup can be reached with up to K transactions (default: 0) |

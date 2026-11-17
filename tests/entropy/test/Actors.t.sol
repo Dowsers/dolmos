@@ -198,3 +198,8 @@ contract DelegatedOwnerTest is Test {
         targetContract(address(owned));
     }
 }
+
+/// renounceOwnership() is excluded by the annotation: never called after setUp, so the
+/// owner keeps setStep()
+/// @custom:dolmos --entropy-exclude renounceOwnership
+contract StepperNoRenounceTest is StepperActorsTest {}

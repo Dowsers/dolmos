@@ -76,6 +76,7 @@ import time
 import traceback
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 
 from rich.markup import escape
 from rich.table import Table
@@ -1460,6 +1461,8 @@ class EntropyReport:
     # actors: the rights gained since the reference (e.g. anyone can mint), each with
     # the shortest sequence found
     escalations: list[Escalation] = field(default_factory=list)
+    # --entropy-exclude: the target functions excluded, e.g. "Vault.renounceAdmin()"
+    excluded: list[str] = field(default_factory=list)
 
 
 class EntropySearch:
@@ -1489,6 +1492,10 @@ class EntropySearch:
 
         # right gained -> (depth, node, state) of the first state where it is
         self.gains: dict[str, tuple[int, Node, StateEntropy]] = {}
+
+        # --entropy-exclude: the functions excluded, and the patterns that matched
+        self.excluded: set[str] = set()
+        self.matched: set[str] = set()
 
         # (key, state, node), lowest first
         self.best: list[tuple[tuple, StateEntropy, Node]] = []
@@ -1604,6 +1611,11 @@ class EntropySearch:
                 witnesses[id(node)] = self.witness(node)[0]
             report.escalations.append(Escalation(right, depth, witnesses[id(node)]))
 
+        report.excluded = sorted(self.excluded)
+        for pattern in self.args.entropy_exclude:
+            if pattern not in self.matched:
+                warn(f"--entropy-exclude: no target function matches {pattern!r}")
+
         report.queries = self.meter.queries
         report.unknown_queries = self.meter.unknown_queries
         report.time = time.perf_counter() - start
@@ -1645,10 +1657,16 @@ class EntropySearch:
     #
 
     def run_probes(self, ex: Exec) -> list[Probe]:
-        """Executes every target function from the state."""
+        """Executes every target function from the state, but the excluded ones."""
         probes: list[Probe] = []
         for addr in sorted(self.hooks.target_contracts(ex), key=int_of):
             for target in self.hooks.target_functions(ex, addr):
+                if (
+                    pattern := excluded_by(target, self.args.entropy_exclude)
+                ) is not None:
+                    self.excluded.add(f"{target.contract_name}.{target.fun_info.sig}")
+                    self.matched.add(pattern)
+                    continue
                 env = self.hooks.tx_env(ex, addr)
                 probes.append(run_probe(self.args, ex, target, env, self.eoa_senders))
         return probes
@@ -2362,6 +2380,26 @@ def render_number(n: int) -> str:
     return hex(n)
 
 
+def excluded_by(target: TargetFunction, patterns: tuple[str, ...]) -> str | None:
+    """
+    The first pattern of --entropy-exclude that matches the target function, if any:
+    a selector (0x715018a6), or a pattern (fnmatch) of its name, its signature, or
+    either after its contract name (renounceOwnership, renounce*, Vault.set*,
+    Vault.setFee(uint8)).
+    """
+    info = target.fun_info
+    selector = f"0x{info.selector}".lower() if info.selector else None
+    contract = target.contract_name
+    names = (info.name, info.sig, f"{contract}.{info.name}", f"{contract}.{info.sig}")
+    for pattern in patterns:
+        if pattern.startswith("0x"):
+            if pattern == selector:
+                return pattern
+        elif any(fnmatchcase(name, pattern) for name in names if name):
+            return pattern
+    return None
+
+
 def addr_term(addr) -> ExprRef:
     """An address as a 160-bit term."""
     term = z3_term(addr)
@@ -2644,6 +2682,9 @@ def print_entropy_report(report: EntropyReport) -> None:
         + f"inputs: {','.join(report.inputs) or 'none'}, "
         + f"{report.queries} queries, time: {report.time:.2f}s)"
     )
+    if report.excluded:
+        print(f"Excluded (--entropy-exclude): {', '.join(report.excluded)}")
+
     with_actors = bool(report.actors)
     if with_actors:
         actors = ", ".join(

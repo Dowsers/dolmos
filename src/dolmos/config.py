@@ -192,6 +192,60 @@ class ParseCSVEntropyInputs(argparse.Action):
         return ",".join(values)
 
 
+class ParseEntropyExclude(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        values = ParseEntropyExclude.parse(values)
+        setattr(namespace, self.dest, values)
+
+    @staticmethod
+    def split(text: str) -> list[str]:
+        """Splits on the commas outside parentheses: f(uint256,address),g"""
+        entries, depth, current = [], 0, []
+        for char in text:
+            if char == "," and depth == 0:
+                entries.append("".join(current))
+                current = []
+                continue
+            depth += {"(": 1, ")": -1}.get(char, 0)
+            if depth < 0:
+                raise ValueError(f"unbalanced parentheses: {text!r}")
+            current.append(char)
+        if depth != 0:
+            raise ValueError(f"unbalanced parentheses: {text!r}")
+        entries.append("".join(current))
+        return entries
+
+    @staticmethod
+    def parse(values: str | list[str]) -> tuple[str, ...]:
+        """
+        Function patterns, without spaces (f(uint256, address) is f(uint256,address)),
+        and selectors, as 0x<8 lowercase hex digits>; a list (dolmos.toml) is accepted.
+        """
+        if isinstance(values, list | tuple):
+            texts = [str(v) for v in values]
+        else:
+            texts = [values]
+
+        patterns = []
+        for text in texts:
+            for entry in ParseEntropyExclude.split(text):
+                entry = "".join(entry.split())
+                if not entry:
+                    continue
+                if entry.lower().startswith("0x"):
+                    if not re.fullmatch(r"0x[0-9a-fA-F]{8}", entry):
+                        raise ValueError(f"invalid selector: {entry!r} (4 bytes)")
+                    entry = entry.lower()
+                elif not re.fullmatch(r"[A-Za-z0-9_$.*?\[\]!(),]+", entry):
+                    raise ValueError(f"invalid function pattern: {entry!r}")
+                patterns.append(entry)
+        return tuple(dict.fromkeys(patterns))
+
+    @staticmethod
+    def unparse(values: tuple[str, ...]) -> str:
+        return ",".join(values)
+
+
 class ParseCSVEntropyActors(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         values = ParseCSVEntropyActors.parse(values)
@@ -903,6 +957,19 @@ class Config:
     entropy_view: bool = arg(
         help="also measure the view and pure functions of the targets (they never extend the sequences)",
         global_default=False,
+        group=entropy_group,
+    )
+
+    entropy_exclude: str = arg(
+        help=(
+            "functions never called in the entropy search after setUp, nor measured, "
+            "like renounceOwnership: a name, a signature, Contract.name, a pattern "
+            "(renounce*, Vault.set*), or a selector (0x715018a6). In dolmos.toml, "
+            "a string or a list"
+        ),
+        global_default="",
+        metavar="FUNCTION,...",
+        action=ParseEntropyExclude,
         group=entropy_group,
     )
 

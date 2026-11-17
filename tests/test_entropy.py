@@ -18,10 +18,12 @@ from z3 import (
 )
 
 from dolmos.__main__ import _main
+from dolmos.calldata import FunctionInfo
 from dolmos.config import (
     ConfigSource,
     ParseCSVEntropyActors,
     ParseCSVEntropyInputs,
+    ParseEntropyExclude,
     arg_parser,
     default_config,
 )
@@ -31,7 +33,9 @@ from dolmos.entropy import (
     EntropyMeter,
     InputVar,
     StateEntropy,
+    TargetFunction,
     entropy_key,
+    excluded_by,
     log2_sum_exp2,
     max_key,
     render_number,
@@ -792,3 +796,137 @@ def test_sender_address():
     addr = f_vmaddr(BitVecVal(42, 256))
     word = ZeroExt(96, addr)
     assert sender_address(word).eq(addr)
+
+
+#
+# excluded functions
+#
+
+
+def test_parse_entropy_exclude():
+    parse = ParseEntropyExclude.parse
+    assert parse("renounceOwnership, Vault.setLimits(uint256, uint256),0x715018A6") == (
+        "renounceOwnership",
+        "Vault.setLimits(uint256,uint256)",
+        "0x715018a6",
+    )
+    # dolmos.toml: a list
+    assert parse(["transferOwnership(address)", "pause,unpause"]) == (
+        "transferOwnership(address)",
+        "pause",
+        "unpause",
+    )
+    assert parse("") == ()
+    assert parse("a,a") == ("a",)
+    for invalid in ("f(uint256", "g)", "0x1234", "a-b"):
+        with pytest.raises(ValueError):
+            parse(invalid)
+
+
+def test_excluded_by():
+    target = TargetFunction(
+        addr=BitVecVal(0xAAAA0002, 160),
+        contract_name="Vault",
+        abi={},
+        fun_info=FunctionInfo(
+            "Vault", "renounceOwnership", "renounceOwnership()", "715018a6"
+        ),
+    )
+    for pattern in (
+        "renounceOwnership",
+        "renounceOwnership()",
+        "Vault.renounceOwnership",
+        "Vault.renounceOwnership()",
+        "renounce*",
+        "Vault.*",
+        "0x715018a6",
+    ):
+        assert excluded_by(target, (pattern,)) == pattern
+    for pattern in ("renounce", "Token.*", "renounceOwnership(address)", "0x12345678"):
+        assert excluded_by(target, (pattern,)) is None
+    # the first pattern that matches
+    assert excluded_by(target, ("pause", "renounce*", "0x715018a6")) == "renounce*"
+
+
+def function_names(state) -> set[str]:
+    return {f.function for f in state.functions}
+
+
+def test_exclude_cli(dolmos_options):
+    # without renounceAdmin() and transferAdmin(), the admin keeps his privileges: the
+    # lowest entropy is pause() (nobody can deposit)
+    report = run_entropy(
+        "VaultActorsTest",
+        dolmos_options,
+        "--entropy-depth",
+        "1",
+        "--entropy-actors",
+        "admin,alice",
+        "--entropy-objective",
+        "privileges",
+        "--entropy-exclude",
+        "renounceAdmin,transferAdmin(address)",
+    )
+    assert report.excluded == ["Vault.renounceAdmin()", "Vault.transferAdmin(address)"]
+    for state in report.best + report.per_depth:
+        assert not function_names(state) & {"renounceAdmin()", "transferAdmin(address)"}
+        assert all("renounceAdmin" not in line for line in state.witness or [])
+    best = report.best[0]
+    assert (best.privileges, best.privileges_total) == (3, 3)
+    assert "pause() by admin" in best.witness[0]
+
+
+def test_exclude_config_file(dolmos_options, tmp_path):
+    # project configuration: dolmos.toml, with a list
+    config = tmp_path / "dolmos.toml"
+    config.write_text(
+        '[global]\nentropy-exclude = ["renounceAdmin", "Vault.transfer*"]\n'
+    )
+    report = run_entropy(
+        "VaultActorsTest",
+        dolmos_options,
+        "--config",
+        str(config),
+        "--entropy-depth",
+        "1",
+        "--entropy-actors",
+        "admin",
+    )
+    assert report.excluded == ["Vault.renounceAdmin()", "Vault.transferAdmin(address)"]
+
+
+def test_exclude_annotation(dolmos_options):
+    # @custom:dolmos --entropy-exclude renounceOwnership on the test contract
+    report = run_entropy(
+        "StepperNoRenounceTest",
+        dolmos_options,
+        "--entropy-depth",
+        "1",
+        "--entropy-auto-actors",
+        "--entropy-objective",
+        "privileges",
+    )
+    assert report.excluded == ["Stepper.renounceOwnership()"]
+    # the owner can no longer renounce: he keeps setStep()
+    best = report.best[0]
+    assert best.privileges == best.privileges_total == 1
+    assert "renounceOwnership()" not in function_names(best)
+
+
+def test_exclude_maxsetup(dolmos_options):
+    # the excluded functions are not used to reach the maximal setup either
+    report = run_entropy(
+        "Gate2MaxSetupTest",
+        dolmos_options,
+        "--entropy-depth",
+        "1",
+        "--maxsetup",
+        "--entropy-maxsetup-depth",
+        "1",
+        "--entropy-actors",
+        "admin",
+        "--entropy-exclude",
+        "open",
+    )
+    assert report.excluded == ["Gate2.open()"]
+    assert report.maxsetup.depth == 0

@@ -84,6 +84,11 @@ All notable changes to dolmos are documented here. The format follows
   setup of maximal entropy (the values of the symbols of setUp that leave the most
   rights callable, with the widest domains, possibly after `--entropy-maxsetup-depth`
   transactions), which the search for the minimum starts from
+- entropy search, excluded functions: `--entropy-exclude renounceOwnership,Vault.set*`
+  (names, signatures, `Contract.name`, patterns or selectors) takes functions out of
+  the search: never called after setUp, nor measured; configurable in `dolmos.toml`
+  (a string or a list), on a test contract (`@custom:dolmos`) or on the command line,
+  with a warning for the entries that match no target function
 
 ### Changed
 
