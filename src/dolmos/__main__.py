@@ -2241,6 +2241,11 @@ def _main(_args=None) -> MainResult:
         error("--gas-tracking needs --gas-model symbolic (the default)")
         return MainResult(1)
 
+    # --call-failure: with a metered gas, the gas itself decides whether a call fails
+    if args.call_failure not in (None, "none") and args.gas_model == "metered":
+        error("--call-failure needs --gas-model symbolic (the default)")
+        return MainResult(1)
+
     init_env(args.root)
 
     if args.disable_gc:

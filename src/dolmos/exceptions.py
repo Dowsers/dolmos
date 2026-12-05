@@ -102,6 +102,15 @@ class OutOfGasError(ExceptionalHalt):
     pass
 
 
+class InjectedCallFailure(ExceptionalHalt):
+    """
+    The failure of a call made by --call-failure, as if the callee had run out of gas:
+    the callee has no effect and returns no data.
+    """
+
+    pass
+
+
 class InsufficientFunds(ExceptionalHalt):
     """
     Occurs when an account is trying to send more value than its balance.

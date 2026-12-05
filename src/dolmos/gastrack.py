@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0
 
 """
-Gas tracking (--gas-tracking).
+Gas tracking (--gas-tracking) and call failure injection (--call-failure).
 
-It works with the default gas model, where gas is not measured: each GAS reads a
+Both work with the default gas model, where gas is not measured: each GAS reads a
 fresh symbol f_gas(n), and the gas argument of a call is otherwise ignored. A value
 computed from gasleft() is a term that contains f_gas, and the gas argument of a call
-says how the caller bounds the gas of the callee. See docs/gas-tracking.md.
+says how the caller bounds the gas of the callee. See docs/gas-tracking.md and
+docs/call-failure.md.
 """
 
 from z3 import Z3_OP_UNINTERPRETED, ExprRef, is_app, is_bv_value
@@ -47,6 +48,8 @@ GAS_DEPENDENT_BRANCH = ErrorCode("gas-dependent-branch")
 GAS_DELTA = ErrorCode("gas-delta")
 GAS_DEPENDENT_VALUE = ErrorCode("gas-dependent-value")
 GAS_DEPENDENT_STORE = ErrorCode("gas-dependent-store")
+TOLERATED_CALL_FAILURE = ErrorCode("tolerated-call-failure")
+WRITE_AFTER_FAILED_CALL = ErrorCode("write-after-failed-call")
 
 
 class TermScanner:

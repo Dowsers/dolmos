@@ -434,6 +434,22 @@ class Config:
         global_default=False,
     )
 
+    call_failure: str = arg(
+        help="also explore the failure of the calls made by the contracts under test, as if the callee ran "
+        "out of gas: the call returns 0 and the callee has no effect. bounded: the calls whose gas argument "
+        "is not gasleft() (transfer, send, call{gas: N}, ...); all: every call to an account with code. "
+        "Reports the failures that the transaction tolerates, and the storage writes that follow them. "
+        "Needs --gas-model symbolic",
+        global_default="none",
+        choices=["none", "bounded", "all"],
+    )
+
+    call_failure_limit: int = arg(
+        help="the most calls made to fail on a path, with --call-failure",
+        global_default=1,
+        metavar="N",
+    )
+
     ffi: bool = arg(
         help="allow the usage of FFI to call external functions",
         global_default=False,

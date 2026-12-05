@@ -20,6 +20,19 @@ All notable changes to dolmos are documented here. The format follows
     differences of two readings (`gas-delta`)
   - needs `--gas-model symbolic`, the default
 
+- `--call-failure bounded|all`: also explores the failure of the calls made by the
+  contracts under test, as if the callee ran out of gas: the call returns 0 and the
+  callee has no effect. `bounded` selects the calls whose gas argument is not
+  `gasleft()`, `all` every call to an account with code. See
+  [docs/call-failure.md](docs/call-failure.md)
+  - `--call-failure-limit N`, the most calls made to fail on a path (default 1)
+  - the failure is noted in the counterexamples
+  - `tolerated-call-failure`: a call was made to fail and the transaction still
+    succeeded
+  - `write-after-failed-call`: storage was written after the failure, and the write
+    persists
+  - needs `--gas-model symbolic`, the default
+
 ## [0.5.0] - 2026-12-04
 
 ### Added

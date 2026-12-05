@@ -51,4 +51,5 @@ not reported.
   reported, and the loop and depth bounds apply.
 - A finding says that the contract depends on the gas, not that it breaks: whether
   a gas amount is still enough after a repricing is a question for
-  `--gas-model metered`, under both EVM versions.
+  `--gas-model metered`, under both EVM versions. What happens if a bounded call
+  fails is shown by `--call-failure bounded` ([call-failure.md](call-failure.md)).

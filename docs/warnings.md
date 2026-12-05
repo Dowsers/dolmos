@@ -96,3 +96,18 @@ such as a refund of gas costs. The amount changes with a gas repricing. See
 
 With `--gas-tracking`: a contract under test writes to storage a value computed from
 `gasleft()`, such as the gas used by an operation. See [gas tracking](gas-tracking.md).
+
+## tolerated-call-failure
+
+With `--call-failure`: a call made by a contract under test was made to fail, as if
+its callee had run out of gas, and the transaction still succeeded. The contract
+tolerates the failure, by design or not; if the call is given a fixed amount of gas,
+a gas repricing can make the failure happen for real. See
+[call failures](call-failure.md).
+
+## write-after-failed-call
+
+With `--call-failure`: after a call made to fail, a contract wrote to storage, and the
+write persists at the end of the transaction. If the write records the operation as
+done (a nonce, a request marked as processed), the failure is permanent: the action
+of the call is lost and cannot be retried. See [call failures](call-failure.md).

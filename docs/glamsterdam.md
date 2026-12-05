@@ -88,7 +88,9 @@ of EIP-8037 makes possible.
 
 To find what depends on the gas in the contracts under test (calls with a bounded
 gas, guards and measures based on `gasleft()`), use the symbolic gas with
-`--gas-tracking`: see [gas-tracking.md](gas-tracking.md).
+`--gas-tracking`: see [gas-tracking.md](gas-tracking.md). To see what happens when
+such a call runs out of gas, make it fail with `--call-failure bounded`: see
+[call-failure.md](call-failure.md).
 
 To check a contract against the new costs, measure gas:
 

@@ -148,6 +148,7 @@ from dolmos.exceptions import (
     EvmException,
     FailCheatcode,
     InfeasiblePath,
+    InjectedCallFailure,
     InsufficientFunds,
     InvalidJumpDestError,
     InvalidOpcode,
@@ -175,6 +176,8 @@ from dolmos.gastrack import (
     GAS_DEPENDENT_CALL,
     GAS_DEPENDENT_STORE,
     GAS_DEPENDENT_VALUE,
+    TOLERATED_CALL_FAILURE,
+    WRITE_AFTER_FAILED_CALL,
     TermScanner,
     describe_gas,
     gas_kind,
@@ -654,6 +657,12 @@ class CallContext:
     returndata_override: ByteVec | None = None
     # gas of this frame, with --gas-model metered
     gas: GasMeter | None = None
+    # --call-failure: where the calls made to fail on the path are, among those that
+    # this frame and the frames it called tolerated, and the storage writes that
+    # followed them, as (failure, write). A frame starts with the failures of its
+    # caller; when it succeeds, its caller takes over both.
+    injected_failures: tuple[str, ...] = ()
+    writes_after_failure: tuple[tuple[str, str], ...] = ()
 
     def __deepcopy__(self, memo) -> "CallContext":
         """
@@ -674,6 +683,8 @@ class CallContext:
             expectations=deepcopy(self.expectations, memo),
             returndata_override=self.returndata_override,
             gas=self.gas.copy() if self.gas is not None else None,
+            injected_failures=self.injected_failures,
+            writes_after_failure=self.writes_after_failure,
         )
 
     def replace_last_subcall(self) -> "CallContext":
@@ -2576,6 +2587,19 @@ class SEVM:
         # (code, site, what) -> message, so that each is reported once per test
         self.gas_findings: dict[tuple[str, str, str], str] = {}
 
+        # --call-failure: also explores the failure of the calls made by the contracts
+        # under test, as if the callee ran out of gas. Not with a metered gas, where
+        # the gas itself decides whether a call fails.
+        call_failure = self.options.call_failure or "none"
+        if call_failure not in ("none", "bounded", "all"):
+            raise ValueError(f"--call-failure: unknown scope {call_failure}")
+        if call_failure != "none" and metered:
+            raise ValueError("--call-failure needs --gas-model symbolic")
+        self.call_failure: str = "none" if in_setup(fun_info) else call_failure
+        self.call_failure_limit: int = self.options.call_failure_limit
+        # (code, failure, write) -> message, so that each is reported once per test
+        self.failure_findings: dict[tuple[str, ...], str] = {}
+
     def gas_finding(self, ex: Exec, code: ErrorCode, what: str) -> None:
         """
         Reports, once per test, something that depends on the gas at the current
@@ -2591,6 +2615,84 @@ class SEVM:
 
         message = f"{self.fun_info.sig}: {what} at {site}"
         self.gas_findings[key] = message
+        warn_code(code, message, allow_duplicate=False)
+
+    def may_fail(self, ex: Exec, bounded_gas: str | None) -> bool:
+        """--call-failure: whether the call at the current instruction is made to fail"""
+        scope = self.call_failure
+        if scope == "none" or (scope == "bounded" and bounded_gas is None):
+            return False
+        if is_test_contract(ex.this()):
+            return False
+        return len(ex.context.injected_failures) < self.call_failure_limit
+
+    def inject_call_failure(
+        self, ex: Exec, message: Message, ret_loc: int, ret_size: int, stack
+    ) -> None:
+        """
+        Adds a path where the call at the current instruction fails, as if the callee
+        ran out of gas: it has no effect, and the call returns 0 and no data.
+        """
+        site = site_of(ex)
+        fail_ex = self.create_branch(ex, BoolVal(True), ex.pc)
+
+        error = InjectedCallFailure(f"the call at {site} fails (--call-failure)")
+        fail_ex.context.trace.append(
+            CallContext(
+                message=message,
+                output=CallOutput(data=ByteVec(), error=error),
+                depth=ex.context.depth + 1,
+            )
+        )
+        copy_returndata_to_memory(ByteVec(), ret_loc, ret_size, fail_ex)
+        fail_ex.st.push(ZERO)
+
+        fail_ex.context.injected_failures += (site,)
+        # printed with the counterexamples of this path
+        fail_ex.calldata_choices.append(f"the call at {site} fails (--call-failure)")
+
+        fail_ex.advance()
+        stack.push(fail_ex)
+
+    def note_write_after_failure(self, ex: Exec) -> None:
+        """--call-failure: an SSTORE that follows a call made to fail on the path"""
+        if is_test_contract(ex.this()):
+            return
+
+        context = ex.context
+        site = site_of(ex)
+        new = tuple(
+            (failure, site)
+            for failure in context.injected_failures
+            if (failure, site) not in context.writes_after_failure
+        )
+        context.writes_after_failure += new
+
+    def report_tolerated_failures(self, ex: Exec) -> None:
+        """
+        --call-failure: reports, once per test, the calls made to fail on a path that
+        succeeded, and the storage writes that followed them
+        """
+        sig = self.fun_info.sig
+        context = ex.context
+
+        for failure in context.injected_failures:
+            what = f"the call at {failure} can fail and the transaction still succeeds"
+            self.failure_finding(TOLERATED_CALL_FAILURE, (failure,), f"{sig}: {what}")
+
+        for failure, write in context.writes_after_failure:
+            what = (
+                f"after the failed call at {failure}, storage is written at {write}"
+                ", and the write persists"
+            )
+            key = (failure, write)
+            self.failure_finding(WRITE_AFTER_FAILED_CALL, key, f"{sig}: {what}")
+
+    def failure_finding(self, code: ErrorCode, key: tuple, message: str) -> None:
+        key = (code.code, *key)
+        if key in self.failure_findings:
+            return
+        self.failure_findings[key] = message
         warn_code(code, message, allow_duplicate=False)
 
     def div_xy_y(self, w1: Word, w2: Word) -> Word:
@@ -2999,10 +3101,8 @@ class SEVM:
         # NOTE: ex.balance_of(to) must be called **after** updating the caller's balance above, to correctly handle the self-transfer case
         ex.balance_update(to, BV(ex.balance_of(to)).add(value))
 
-    def track_call_gas(self, ex: Exec, gas_arg, fund: BV) -> None:
+    def track_call_gas(self, ex: Exec, gas_arg: BV, fund: BV, kind: str | None) -> None:
         """--gas-tracking: how the call bounds the gas of its callee, and its value"""
-        gas_arg = gas_arg if isinstance(gas_arg, BV) else BV(gas_arg)
-        kind = gas_kind(gas_arg, fund, self.term_scanner)
         if kind is not None:
             what = f"call with {describe_gas(gas_arg, kind)}"
             self.gas_finding(ex, GAS_DEPENDENT_CALL, what)
@@ -3028,8 +3128,15 @@ class SEVM:
         to: BV = uint160(ex.st.pop())
         fund: BV = ZERO if op in [OP_STATICCALL, OP_DELEGATECALL] else ex.st.popi()
 
-        if self.gas_tracking and to not in CHEATCODE_ADDRESSES:
-            self.track_call_gas(ex, gas_arg, fund)
+        # how the call bounds the gas of its callee (None: it forwards gasleft())
+        bounded_gas = None
+        if (
+            self.gas_tracking or self.call_failure == "bounded"
+        ) and to not in CHEATCODE_ADDRESSES:
+            gas_arg = gas_arg if isinstance(gas_arg, BV) else BV(gas_arg)
+            bounded_gas = gas_kind(gas_arg, fund, self.term_scanner)
+            if self.gas_tracking:
+                self.track_call_gas(ex, gas_arg, fund, bounded_gas)
 
         arg_loc: int = ex.mloc(check_size=False)
         arg_size: int = ex.int_of(ex.st.pop(), "symbolic CALL input data size")
@@ -3076,6 +3183,10 @@ class SEVM:
                 self.transfer_value(ex, pranked_caller, to, fund, condition)
 
         def call_known(to: Address) -> None:
+            # --call-failure: a path where the call fails, from the state before it
+            if expected is None and self.may_fail(ex, bounded_gas):
+                self.inject_call_failure(ex, message, ret_loc, ret_size, stack)
+
             # backup current state
             orig_code = ex.code.copy()
             orig_storage = deepcopy(ex.storage)
@@ -3086,6 +3197,7 @@ class SEVM:
             send_callvalue()
 
             sub_context = CallContext(message=message, depth=ex.context.depth + 1)
+            sub_context.injected_failures = ex.context.injected_failures
             if op == OP_CALL and (log := self.transfer_log(pranked_caller, to, fund)):
                 sub_context.trace.append(log)
 
@@ -3133,6 +3245,9 @@ class SEVM:
                     new_ex.context.output.accounts_to_delete |= (
                         subcall.output.accounts_to_delete
                     )
+                    # --call-failure: what the subcall tolerated persists
+                    new_ex.context.injected_failures = subcall.injected_failures
+                    new_ex.context.writes_after_failure += subcall.writes_after_failure
 
                 if not subcall_success:
                     # revert network states
@@ -3508,6 +3623,7 @@ class SEVM:
         self.transfer_value(ex, pranked_caller, new_addr, value)
 
         sub_context = CallContext(message=message, depth=ex.context.depth + 1)
+        sub_context.injected_failures = ex.context.injected_failures
         if log := self.transfer_log(pranked_caller, new_addr, value):
             sub_context.trace.append(log)
 
@@ -3552,6 +3668,9 @@ class SEVM:
                 new_ex.context.output.accounts_to_delete |= (
                     subcall.output.accounts_to_delete
                 )
+                # --call-failure: what the constructor tolerated persists
+                new_ex.context.injected_failures = subcall.injected_failures
+                new_ex.context.writes_after_failure += subcall.writes_after_failure
 
                 # new contract code, will revert if data is None
                 new_code = Contract(deployed_bytecode)
@@ -4177,6 +4296,8 @@ class SEVM:
             if ex.callback is None:
                 if output.error is None and output.accounts_to_delete:
                     self.delete_accounts(ex, output.accounts_to_delete)
+                if output.error is None and ex.context.injected_failures:
+                    self.report_tolerated_failures(ex)
                 stack.completed_paths += 1
                 yield ex
 
@@ -4508,6 +4629,8 @@ class SEVM:
                     if gas_tracking and self.term_scanner.has_gas(value):
                         what = "storage write of a value computed from gasleft()"
                         self.gas_finding(ex, GAS_DEPENDENT_STORE, what)
+                    if ex.context.injected_failures:
+                        self.note_write_after_failure(ex)
                     self.sstore(ex, ex.this(), slot, value)
 
                 elif opcode == OP_SHA3:
