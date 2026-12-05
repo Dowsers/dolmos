@@ -19,7 +19,8 @@ PaSTTeL (experimental): see [docs/loop-termination.md](https://github.com/Dowser
 The Amsterdam fork of the Glamsterdam upgrade is available with `--evm-version amsterdam`:
 see [docs/glamsterdam.md](https://github.com/Dowsers/dolmos/blob/main/docs/glamsterdam.md). Gas is not measured by default; `--gas-model metered` charges
 instructions and calls according to the gas schedule of the fork, including the state gas of Amsterdam:
-see [docs/gas.md](https://github.com/Dowsers/dolmos/blob/main/docs/gas.md).
+see [docs/gas.md](https://github.com/Dowsers/dolmos/blob/main/docs/gas.md). `--gas-tracking` reports what depends on the gas in the contracts under test:
+see [docs/gas-tracking.md](https://github.com/Dowsers/dolmos/blob/main/docs/gas-tracking.md).
 
 ## Features
 

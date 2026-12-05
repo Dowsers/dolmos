@@ -62,3 +62,37 @@ question are bounded by a small constant.
 
 To find out whether these loops terminate, export them with `--dump-lassos` and
 analyse them with PaSTTeL: see [loop-termination.md](loop-termination.md).
+
+## gas-dependent-call
+
+With `--gas-tracking`: a contract under test makes a call whose gas argument is not
+`gasleft()` itself: a constant, the 2300 stipend of `transfer` and `send`, a value
+read from storage or taken from the input, or a value computed from `gasleft()`. The
+callee only gets that amount, so the call can fail when its cost grows, as with a gas
+repricing. Check it with `--gas-model metered` under the old and the new EVM version.
+See [gas tracking](gas-tracking.md).
+
+## gas-dependent-branch
+
+With `--gas-tracking`: a branch of a contract under test is decided by a value
+computed from `gasleft()`, typically a guard before a call. What it protects depends
+on the gas costs and, from Amsterdam, on the state gas reservoir, which `gasleft()`
+does not see. See [gas tracking](gas-tracking.md).
+
+## gas-delta
+
+With `--gas-tracking`: a contract under test subtracts two values computed from
+`gasleft()`, usually to measure the gas used. From Amsterdam the result can be
+negative, as state gas that comes back increases `gasleft()`. See
+[gas tracking](gas-tracking.md).
+
+## gas-dependent-value
+
+With `--gas-tracking`: a contract under test sends a value computed from `gasleft()`,
+such as a refund of gas costs. The amount changes with a gas repricing. See
+[gas tracking](gas-tracking.md).
+
+## gas-dependent-store
+
+With `--gas-tracking`: a contract under test writes to storage a value computed from
+`gasleft()`, such as the gas used by an operation. See [gas tracking](gas-tracking.md).

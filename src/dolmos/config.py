@@ -426,6 +426,14 @@ class Config:
         metavar="NAME=VALUE,...",
     )
 
+    gas_tracking: bool = arg(
+        help="report what depends on the gas in the contracts under test: calls whose gas argument is "
+        "not gasleft() (a constant, the 2300 stipend, a value read from storage or taken from the input, "
+        "a value computed from gasleft()), and branches, storage writes, call values and differences "
+        "computed from gasleft(). Needs --gas-model symbolic",
+        global_default=False,
+    )
+
     ffi: bool = arg(
         help="allow the usage of FFI to call external functions",
         global_default=False,

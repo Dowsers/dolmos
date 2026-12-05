@@ -169,8 +169,20 @@ from dolmos.expectations import (
     revert_reason_matches,
 )
 from dolmos.gas import GasMeter, GasModel
+from dolmos.gastrack import (
+    GAS_DELTA,
+    GAS_DEPENDENT_BRANCH,
+    GAS_DEPENDENT_CALL,
+    GAS_DEPENDENT_STORE,
+    GAS_DEPENDENT_VALUE,
+    TermScanner,
+    describe_gas,
+    gas_kind,
+    site_of,
+)
 from dolmos.logs import (
     INTERNAL_ERROR,
+    ErrorCode,
     debug,
     debug_once,
     warn,
@@ -299,6 +311,19 @@ CHEATCODE_ADDRESSES: tuple[BV, ...] = (
     svm_cheat_code.address,
     console.address,
 )
+
+
+def is_test_contract(address) -> bool:
+    try:
+        return bool(eq(address, FOUNDRY_TEST))
+    except Exception:
+        return False
+
+
+def in_setup(fun_info: FunctionInfo) -> bool:
+    """whether the function is the setup of a test contract (or its deployment)"""
+    name = fun_info.name
+    return name is None or name == "setUp" or name.startswith("setUpSymbolic")
 
 
 # (pc, (jumpdest, ...))
@@ -2540,6 +2565,34 @@ class SEVM:
         metered = self.options.gas_model == "metered"
         self.gas: GasModel | None = GasModel(self) if metered else None
 
+        # --gas-tracking: what depends on the gas in the contracts under test. It
+        # relies on the gasleft() readings being symbols, so not with a metered gas.
+        if self.options.gas_tracking and metered:
+            raise ValueError("--gas-tracking needs --gas-model symbolic")
+        self.gas_tracking: bool = bool(self.options.gas_tracking) and not in_setup(
+            fun_info
+        )
+        self.term_scanner = TermScanner()
+        # (code, site, what) -> message, so that each is reported once per test
+        self.gas_findings: dict[tuple[str, str, str], str] = {}
+
+    def gas_finding(self, ex: Exec, code: ErrorCode, what: str) -> None:
+        """
+        Reports, once per test, something that depends on the gas at the current
+        instruction (--gas-tracking). The test contract itself is not reported.
+        """
+        if is_test_contract(ex.this()):
+            return
+
+        site = site_of(ex)
+        key = (code.code, site, what)
+        if key in self.gas_findings:
+            return
+
+        message = f"{self.fun_info.sig}: {what} at {site}"
+        self.gas_findings[key] = message
+        warn_code(code, message, allow_duplicate=False)
+
     def div_xy_y(self, w1: Word, w2: Word) -> Word:
         # return the number of bits required to represent the given value. default = 256
         def bitsize(w: Word) -> int:
@@ -2946,6 +2999,18 @@ class SEVM:
         # NOTE: ex.balance_of(to) must be called **after** updating the caller's balance above, to correctly handle the self-transfer case
         ex.balance_update(to, BV(ex.balance_of(to)).add(value))
 
+    def track_call_gas(self, ex: Exec, gas_arg, fund: BV) -> None:
+        """--gas-tracking: how the call bounds the gas of its callee, and its value"""
+        gas_arg = gas_arg if isinstance(gas_arg, BV) else BV(gas_arg)
+        kind = gas_kind(gas_arg, fund, self.term_scanner)
+        if kind is not None:
+            what = f"call with {describe_gas(gas_arg, kind)}"
+            self.gas_finding(ex, GAS_DEPENDENT_CALL, what)
+
+        if self.term_scanner.has_gas(fund):
+            what = "call value computed from gasleft()"
+            self.gas_finding(ex, GAS_DEPENDENT_VALUE, what)
+
     def call(
         self,
         ex: Exec,
@@ -2956,10 +3021,15 @@ class SEVM:
         # `to`: the original (symbolic) target address
         # `to_alias`: a (concrete) alias of the target considered in this path.
         #            it could be None, indicating a non-existent address.
-        ex.st.pop()  # gas
+        # the gas argument: a metered gas reads it in GasModel.charge_call, before
+        # this; otherwise it is only looked at by --gas-tracking
+        gas_arg = ex.st.pop()
 
         to: BV = uint160(ex.st.pop())
         fund: BV = ZERO if op in [OP_STATICCALL, OP_DELEGATECALL] else ex.st.popi()
+
+        if self.gas_tracking and to not in CHEATCODE_ADDRESSES:
+            self.track_call_gas(ex, gas_arg, fund)
 
         arg_loc: int = ex.mloc(check_size=False)
         arg_size: int = ex.int_of(ex.st.pop(), "symbolic CALL input data size")
@@ -3554,6 +3624,9 @@ class SEVM:
         target: int,
         cond: Bool,
     ) -> None:
+        if self.gas_tracking and self.term_scanner.has_gas(cond):
+            self.gas_finding(ex, GAS_DEPENDENT_BRANCH, "branch decided by gasleft()")
+
         cond_z3 = cond.as_z3()
         cond_true = simplify(cond_z3)
         cond_false = simplify(Not(cond_true))
@@ -4116,6 +4189,7 @@ class SEVM:
         no_status = self.options.no_status
         unavailable = self.unavailable_opcodes
         gas = self.gas
+        gas_tracking = self.gas_tracking
         max_depth = self.options.depth
         print_steps = self.options.print_steps
         print_mem = self.options.print_mem
@@ -4340,7 +4414,13 @@ class SEVM:
 
                 elif opcode == OP_SUB:
                     w1 = state.popi()
-                    state.set_top(w1.sub(state.topi()))
+                    w2 = state.topi()
+                    if gas_tracking:
+                        has_gas = self.term_scanner.has_gas
+                        if has_gas(w1) and has_gas(w2):
+                            what = "difference of two gasleft() readings"
+                            self.gas_finding(ex, GAS_DELTA, what)
+                    state.set_top(w1.sub(w2))
 
                 elif opcode == OP_SHL:
                     w1 = state.popi()
@@ -4425,6 +4505,9 @@ class SEVM:
                         self._probe_flags.add("storage written in the loop body")
                     slot: Word = state.popi()
                     value: Word = state.popi()
+                    if gas_tracking and self.term_scanner.has_gas(value):
+                        what = "storage write of a value computed from gasleft()"
+                        self.gas_finding(ex, GAS_DEPENDENT_STORE, what)
                     self.sstore(ex, ex.this(), slot, value)
 
                 elif opcode == OP_SHA3:

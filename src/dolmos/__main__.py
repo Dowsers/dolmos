@@ -2236,6 +2236,11 @@ def _main(_args=None) -> MainResult:
         print(f"{program_name()} {metadata.version('dolmos')}")
         return MainResult(0)
 
+    # --gas-tracking traces the gasleft() symbols, which a metered gas replaces with numbers
+    if args.gas_tracking and args.gas_model == "metered":
+        error("--gas-tracking needs --gas-model symbolic (the default)")
+        return MainResult(1)
+
     init_env(args.root)
 
     if args.disable_gc:

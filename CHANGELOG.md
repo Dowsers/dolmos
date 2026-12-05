@@ -7,6 +7,19 @@ All notable changes to dolmos are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `--gas-tracking`: reports what depends on the gas in the contracts under test, to
+  find those that a gas repricing such as Glamsterdam's can affect. See
+  [docs/gas-tracking.md](docs/gas-tracking.md)
+  - calls whose gas argument is not `gasleft()`: a constant, the 2300 stipend, a
+    value read from storage or taken from the input, or computed from `gasleft()`
+    (`gas-dependent-call`)
+  - branches, call values and storage writes computed from `gasleft()`
+    (`gas-dependent-branch`, `gas-dependent-value`, `gas-dependent-store`), and
+    differences of two readings (`gas-delta`)
+  - needs `--gas-model symbolic`, the default
+
 ## [0.5.0] - 2026-12-04
 
 ### Added
