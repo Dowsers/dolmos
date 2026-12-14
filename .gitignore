@@ -37,3 +37,9 @@ build/
 
 # Lean build files
 .lake/
+
+# benchmarks/glamsterdam: npm install, gen_artifacts.py
+node_modules/
+package-lock.json
+benchmarks/glamsterdam/foundry/src/Artifacts.sol
+benchmarks/glamsterdam/vendor/

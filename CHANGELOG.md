@@ -41,6 +41,8 @@ All notable changes to dolmos are documented here. The format follows
   (OpenZeppelin `MinimalForwarder`, Safe, the Optimism `L1CrossDomainMessenger`, the
   ERC-4337 `EntryPoint`, the Uniswap V2 factory), each with a property that dolmos
   proves under Osaka and refutes under Amsterdam, and controls that hold under both.
+  One control is Coinbase Smart Wallet verifying a real passkey signature with the
+  `P256VERIFY` precompile.
 
 - [benchmarks/statetests](benchmarks/statetests/README.md) runs the state tests of
   `ethereum/execution-specs` on the metered gas model, and compares the status, the
