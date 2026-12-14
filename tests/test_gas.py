@@ -25,6 +25,7 @@ from dolmos.exceptions import DolmosException, OutOfGasError
 from dolmos.gas import (
     AMSTERDAM_SCHEDULE,
     BERLIN_SCHEDULE,
+    NO_GAS,
     Amount,
     add,
     all_but_one_64th,
@@ -36,7 +37,15 @@ from dolmos.gas import (
     sub,
 )
 from dolmos.mapper import BuildOut
-from dolmos.sevm import SEVM, CallContext, Contract, Message, Path, int_of
+from dolmos.sevm import (
+    EMPTY_BALANCE,
+    SEVM,
+    CallContext,
+    Contract,
+    Message,
+    Path,
+    int_of,
+)
 from dolmos.utils import EVM
 
 THIS = 0xAAAA
@@ -70,6 +79,7 @@ def iter_run(
     evm_version: str = "osaka",
     extra_code=None,
     tx_gas_limit: int = LIMIT,
+    balance=None,
     **options,
 ):
     args = default_config().with_overrides(
@@ -91,7 +101,9 @@ def iter_run(
         storage[addr(address)] = sevm.mk_storagedata()
         transient_storage[addr(address)] = sevm.mk_storagedata()
 
-    balance = Store(K(BitVecSort(160), BitVecVal(0, 256)), this, BitVecVal(100, 256))
+    if balance is None:
+        balance = K(BitVecSort(160), BitVecVal(0, 256))
+        balance = Store(balance, this, BitVecVal(100, 256))
 
     message = Message(
         target=this,
@@ -602,3 +614,231 @@ def test_gas_of_each_transaction(fun_info):
     [second] = run_all("5a5a00", fun_info)
     assert used(first) == 2
     assert used(second) == 4
+
+
+#
+# Amsterdam: CREATE2 in a frame with a bounded gas, and to an address that exists
+#
+
+FACTORY = OTHER
+SALT = 0x42
+CODE_SIZE = 45  # the size of an EIP-1167 clone
+
+# initcode: SSTORE(0, 1), an initialization; RETURN of CODE_SIZE zero bytes
+INIT_AND_DEPLOY = "6001600055" + push(CODE_SIZE) + "6000f3"
+# initcode: RETURN of CODE_SIZE zero bytes
+DEPLOY = push(CODE_SIZE) + "6000f3"
+
+
+def create2(initcode: str) -> str:
+    """the initcode at the end of word 0, then CREATE2(0, 32 - n, n, SALT)"""
+    n = len(initcode) // 2
+    return (
+        f"{0x5F + n:02x}{initcode}600052"
+        + push(SALT)
+        + push(n)
+        + push(32 - n)
+        + "6000f5"
+    )
+
+
+def factory(initcode: str) -> str:
+    """CREATE2, then returns the address of the new account (0 if it failed)"""
+    return create2(initcode) + "600052" + "60206000f3"
+
+
+def predict(initcode: str) -> str:
+    """keccak256(0xff ++ FACTORY ++ SALT ++ keccak256(initcode)), on the stack"""
+    n = len(initcode) // 2
+    code = f"{0x5F + n:02x}{initcode}600052" + push(n) + push(32 - n) + "20"
+    code += "607552"  # MSTORE(0x75, keccak256(initcode))
+    code += push(FACTORY, 2) + "603552"  # FACTORY at 0x41
+    code += "60ff604053"  # MSTORE8(0x40, 0xff)
+    code += push(SALT) + "605552"  # SALT at 0x55
+    return code + "6055" + "6040" + "20"  # keccak256 of the 85 bytes at 0x40
+
+
+def relayer(gas: str, fund: str = "") -> str:
+    """
+    Calls FACTORY with the gas pushed by `gas`, then pushes the success of the call
+    and the address that FACTORY returned. `fund` runs first.
+    """
+    return (
+        fund
+        + "6000600052"  # MSTORE(0, 0)
+        + "6020600060006000"  # out: 0, 32; in: 0, 0
+        + push(0)
+        + push(FACTORY, 2)
+        + gas
+        + "f1"
+        + "600051"  # MLOAD(0)
+        + "00"
+    )
+
+
+def deployed(out) -> bool:
+    success, address = out.st.stack[-2:]
+    return int_of(success) == 1 and int_of(address) != 0
+
+
+@pytest.mark.parametrize(
+    "evm_version, tx_gas_limit, expected",
+    [
+        ("osaka", LIMIT, True),
+        # the state gas comes out of the 200000 gas given to the factory
+        ("amsterdam", LIMIT, False),
+        # the reservoir is given whole to the factory, and pays the state gas
+        ("amsterdam", 2**24 + LIMIT, True),
+    ],
+)
+def test_create2_with_a_bounded_gas(evm_version, tx_gas_limit, expected, fun_info):
+    code = relayer(push(200_000, 3))
+    out = run(
+        code,
+        fun_info,
+        evm_version,
+        extra_code={FACTORY: factory(INIT_AND_DEPLOY)},
+        tx_gas_limit=tx_gas_limit,
+    )
+    assert deployed(out) == expected
+
+
+def test_create2_least_gas(fun_info):
+    # the factory is given msg.value gas, without a reservoir
+    outs = run_all(
+        relayer("34"),
+        fun_info,
+        "amsterdam",
+        extra_code={FACTORY: factory(INIT_AND_DEPLOY)},
+    )
+
+    # the factory, up to CREATE2: 6 pushes and an MSTORE of the first word, then
+    # CREATE2 with one word of initcode, and the new account
+    before = 6 * 3 + 3 + 3 + 12000 + 2 + 6 + STATE_ACCOUNT
+    # the frame of the creation: 4 pushes, a cold SSTORE of a new slot, a RETURN that
+    # touches 2 words of memory, and the deposit of the code
+    frame = 4 * 3 + 2100 + 10000 + STATE_SET + 6 + 6 * 2 + 1530 * CODE_SIZE
+    # the frame gets all but one 64th of what the factory has left
+    rest = next(n for n in range(frame, 2 * frame) if n - n // 64 >= frame)
+    least = before + rest
+
+    deploys = [out for out in outs if deployed(out)]
+    assert deploys
+    for out in deploys:
+        assert holds(out, UGE(VALUE, BitVecVal(least, 256)))
+
+    # with exactly that much gas, the factory deploys
+    solver = Solver()
+    solver.add(*deploys[0].path.conditions)
+    solver.add(least == VALUE)
+    assert solver.check() != unsat
+
+
+@pytest.mark.parametrize("funded", [False, True])
+def test_create2_to_a_funded_address(funded, fun_info):
+    # the relayer sends 1 wei to the address of the clone before the factory deploys
+    # it with 200000 gas: the account then exists, and only its code is paid
+    fund = predict(DEPLOY) + "6000600060006000" + push(1) + "85" + push(0) + "f15050"
+    code = relayer(push(200_000, 3), fund if funded else "")
+    out = run(code, fun_info, "amsterdam", extra_code={FACTORY: factory(DEPLOY)})
+    assert deployed(out) == funded
+
+
+def test_create2_to_a_funded_address_pays_its_code(fun_info):
+    fund = predict(DEPLOY) + "6000600060006000" + push(1) + "85" + push(0) + "f15050"
+    code = relayer(push(5_000_000, 3), fund)
+    out = run(
+        code,
+        fun_info,
+        "amsterdam",
+        extra_code={FACTORY: factory(DEPLOY)},
+        tx_gas_limit=BIG_LIMIT,
+    )
+    assert deployed(out)
+    # the transfer of 1 wei creates the account, the creation only pays the code
+    assert out.context.gas.reservoir == amount(
+        300_000 - STATE_ACCOUNT - 1530 * CODE_SIZE
+    )
+
+
+def test_create_without_enough_balance_pays_no_account(fun_info):
+    # CREATE(200, 0, 0) with a balance of 100
+    outs = run_all("6000600060c8f000", fun_info, "amsterdam", tx_gas_limit=BIG_LIMIT)
+    [out] = [out for out in outs if out.context.output.error is None]
+    assert top(out) == 0
+    assert used(out, 2**24) == 3 * 3 + 12000
+    assert out.context.gas.reservoir == amount(300_000)
+
+
+def test_create2_collision(fun_info):
+    # the same CREATE2 twice: the second collides with the account of the first
+    code = create2("60016000f3") + "50" + create2("60016000f3") + "00"
+    out = run(code, fun_info, "amsterdam", tx_gas_limit=BIG_LIMIT)
+
+    assert top(out) == 0
+    # the account and its byte of code are paid once
+    assert out.context.gas.reservoir == amount(300_000 - STATE_ACCOUNT - 1530)
+    # the gas set aside for the second creation is spent
+    assert out.context.gas.left.term < 2**24 // 64
+
+
+def test_create2_code_deposit_out_of_gas(fun_info):
+    # the factory is given msg.value gas: with one gas less than what the creation
+    # needs, the initcode runs, the frame cannot pay for its code, and CREATE2 fails
+    outs = run_all(
+        relayer("34"), fun_info, "amsterdam", extra_code={FACTORY: factory(DEPLOY)}
+    )
+
+    before = 6 * 3 + 3 + 3 + 12000 + 2 + 6 + STATE_ACCOUNT
+    # the frame of the creation: 2 pushes, a RETURN that touches 2 words of memory,
+    # and the deposit of the code
+    initcode_gas = 2 * 3 + 6
+    frame = initcode_gas + 6 * 2 + 1530 * CODE_SIZE
+    rest = next(n for n in range(frame, 2 * frame) if n - n // 64 >= frame)
+    least = before + rest
+
+    def reachable(out, gas: int) -> bool:
+        solver = Solver()
+        solver.add(*out.path.conditions)
+        solver.add(gas == VALUE)
+        return solver.check() != unsat
+
+    def deposit_failed(out) -> bool:
+        if out.context.output.error is not None:
+            return False
+        [call_to_factory] = out.context.subcalls()
+        creations = list(call_to_factory.subcalls())
+        return (
+            bool(creations) and str(creations[-1].output.error) == "gas: code deposit"
+        )
+
+    [deploys] = [out for out in outs if deployed(out)]
+    assert holds(deploys, UGE(VALUE, BitVecVal(least, 256)))
+    assert reachable(deploys, least)
+
+    [fails] = [out for out in outs if deposit_failed(out)]
+    # the factory goes on with the 64th that it kept, and returns the zero address
+    success, address = fails.st.stack[-2:]
+    assert int_of(success) == 1 and int_of(address) == 0
+    assert reachable(fails, least - 1)
+    assert not reachable(fails, least)
+    # the initcode itself had enough gas
+    assert holds(fails, UGE(VALUE, BitVecVal(before + initcode_gas, 256)))
+    # the state gas of the account came back with the failure
+    assert fails.context.gas.state_from_left == NO_GAS
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "600060006000f000",  # CREATE
+        call(OTHER, push(0), value=1) + "00",  # CALL with value
+        push(OTHER, 2) + "ff",  # SELFDESTRUCT
+    ],
+)
+def test_account_without_balance(code, fun_info):
+    # no balance was ever written: reading one gives a constant, not a term
+    outs = run_all(code, fun_info, "amsterdam", balance=EMPTY_BALANCE)
+    assert outs
+    for out in outs:
+        assert not out.context.is_stuck()
