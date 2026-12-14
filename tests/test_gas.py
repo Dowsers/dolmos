@@ -22,7 +22,7 @@ from dolmos.__main__ import mk_block, mk_solver
 from dolmos.bytevec import ByteVec
 from dolmos.calldata import FunctionInfo
 from dolmos.config import ConfigSource, default_config
-from dolmos.exceptions import DolmosException, OutOfGasError
+from dolmos.exceptions import DolmosException, OutOfGasError, StackOverflowError
 from dolmos.gas import (
     AMSTERDAM_SCHEDULE,
     BERLIN_SCHEDULE,
@@ -81,6 +81,7 @@ def iter_run(
     extra_code=None,
     tx_gas_limit: int = LIMIT,
     balance=None,
+    nonce: int | None = None,
     **options,
 ):
     args = default_config().with_overrides(
@@ -125,6 +126,8 @@ def iter_run(
         pgm=bytecode,
         path=Path(mk_solver(args)),
     )
+    if nonce is not None:
+        ex.set_nonce(this, nonce)
     # the paths share their solver: the conditions of a path can only be checked
     # when it is yielded, before the next one is explored
     yield from sevm.run(ex)
@@ -917,6 +920,11 @@ def test_setup_gas_limit(name, expected):
     assert SEVM(args, fun_info).gas.tx_gas_limit == expected
 
 
+#
+# found by the state tests of execution-specs (benchmarks/statetests)
+#
+
+
 def test_jump_to_the_start_of_the_code(fun_info):
     # JUMPDEST; GAS; PUSH2 5000; LT; PUSH1 0; JUMPI; STOP: loops while gas > 5000
     out = run("5b5a611388106000570000", fun_info, tx_gas_limit=10_000)
@@ -931,3 +939,106 @@ def test_stipend_comes_back_without_enough_balance(fun_info):
     [out] = [out for out in run_all(code, fun_info) if top(out) == 0]
     # the access, the value and the new account are paid; the stipend is not kept
     assert used(out) == 7 * 3 + 2600 + 9000 + 25000 - 2300
+
+
+def test_create2_with_empty_initcode(fun_info):
+    out = run("6000600060006000f500", fun_info)
+    assert top(out) != 0
+
+
+def test_code_that_starts_with_0xef_is_rejected(fun_info):
+    # initcode: MSTORE8(0, 0xEF); RETURN(0, 1)
+    initcode = "60ef60005360016000f3"
+    out = run(create2(initcode) + "00", fun_info)
+    assert top(out) == 0
+    # the creation halts: it keeps none of the gas that it was given
+    [creation] = out.context.subcalls()
+    assert str(type(creation.output.error).__name__) == "InvalidContractPrefix"
+
+    # before London, the code is stored
+    out = run(create2(initcode) + "00", fun_info, "berlin")
+    assert top(out) != 0
+
+
+def test_failed_creation_leaves_no_nonce(fun_info):
+    # the initcode reverts: the account is not created, and can be created later
+    out = run(create2("60006000fd") + "00", fun_info)
+    assert top(out) == 0
+    [creation] = out.context.subcalls()
+    assert out.nonce_of(creation.message.target) == 0
+
+
+def test_stack_limit(fun_info):
+    # 1024 words fit on the stack, not one more
+    out = run("6000" * 1024 + "00", fun_info)
+    assert out.context.output.error is None
+
+    out = run("6000" * 1025 + "00", fun_info)
+    assert isinstance(out.context.output.error, StackOverflowError)
+
+    # DUP1 on a full stack
+    out = run("6000" * 1024 + "8000", fun_info)
+    assert isinstance(out.context.output.error, StackOverflowError)
+
+
+@pytest.mark.parametrize(
+    "evm_version, limit", [("osaka", 2 * 0x6000), ("amsterdam", 2 * 0x10000)]
+)
+def test_initcode_size_limit(evm_version, limit, fun_info):
+    def create(size: int):
+        # CREATE(0, 0, size): the initcode is zeros, a STOP
+        code = push(size, 3) + "60006000f000"
+        return run(code, fun_info, evm_version, tx_gas_limit=2**24 + 10**6)
+
+    assert top(create(limit)) != 0
+    # over the limit, the frame of the creator halts (EIP-3860)
+    assert isinstance(create(limit + 1).context.output.error, OutOfGasError)
+
+
+def test_code_size_limit(fun_info):
+    def create(size: int, **options):
+        # initcode: RETURN(0, size)
+        initcode = push(size, 2) + "6000f3"
+        return run(create2(initcode) + "00", fun_info, tx_gas_limit=10**7, **options)
+
+    assert top(create(0x6000)) != 0
+    # code over the limit is not stored: the creation fails (EIP-170)
+    out = create(0x6001)
+    assert top(out) == 0
+    [creation] = out.context.subcalls()
+    assert isinstance(creation.output.error, OutOfGasError)
+
+    # --code-size-limit
+    assert top(create(0x6001, code_size_limit=0x7000)) != 0
+    assert top(create(0x7001, code_size_limit=0x7000)) == 0
+
+
+def test_code_size_limit_of_amsterdam(fun_info):
+    # 64 KiB from Amsterdam (EIP-7954); the reservoir pays for the code
+    def create(size: int):
+        initcode = push(size, 3) + "6000f3"
+        code = create2(initcode) + "00"
+        return run(code, fun_info, "amsterdam", tx_gas_limit=2**24 + 2 * 10**8)
+
+    assert top(create(0x10000)) != 0
+    assert top(create(0x10001)) == 0
+
+
+def test_creator_nonce_at_its_maximum(fun_info):
+    # the creation is not made: nothing is set aside for it, and the nonce stays
+    out = run("600060006000f000", fun_info, nonce=2**64 - 1)
+    assert top(out) == 0
+    assert used(out) == 3 * 3 + 32000
+    assert out.nonce_of(addr(THIS)) == 2**64 - 1
+
+    out = run("600060006000f000", fun_info, nonce=2**64 - 2)
+    assert top(out) != 0
+    assert out.nonce_of(addr(THIS)) == 2**64 - 1
+
+
+def test_creation_without_enough_balance_keeps_the_nonce(fun_info):
+    # CREATE(200, 0, 0) with a balance of 100
+    outs = run_all("6000600060c8f000", fun_info, nonce=7)
+    [out] = [out for out in outs if out.context.output.error is None]
+    assert top(out) == 0
+    assert out.nonce_of(addr(THIS)) == 7
