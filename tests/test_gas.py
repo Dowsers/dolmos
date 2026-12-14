@@ -271,6 +271,17 @@ def test_instruction_costs(hexcode, expected, fun_info):
     assert used(out) == expected
 
 
+@pytest.mark.parametrize(
+    "hexcode, expected",
+    [
+        ("600456fe5b00", 3 + 8 + 1),  # PUSH1 4; JUMP; INVALID; JUMPDEST; STOP
+        ("6001600657fe5b00", 3 + 3 + 10 + 1),  # PUSH1 1; PUSH1 6; JUMPI; ...
+    ],
+)
+def test_jump_pays_for_its_jumpdest(hexcode, expected, fun_info):
+    assert used(run(hexcode, fun_info)) == expected
+
+
 def test_gas_opcode(fun_info):
     out = run("5a5a00", fun_info)
     assert [int_of(x) for x in out.st.stack] == [LIMIT - 2, LIMIT - 4]
@@ -461,6 +472,14 @@ def test_create(fun_info):
     out = run("600060006000f000", fun_info)
     assert top(out) != 0
     assert used(out) == 3 * 3 + 32000
+
+
+def test_created_account_is_warm(fun_info):
+    # CREATE with empty initcode, then CALL(0, new account, 0, 0, 0, 0, 0)
+    code = "600060006000f0" + "6000600060006000600085" + "6000f1" + "00"
+    out = run(code, fun_info)
+    assert top(out) == 1
+    assert used(out) == 3 * 3 + 32000 + 7 * 3 + 100
 
 
 def test_create_pays_for_the_code(fun_info):
@@ -877,3 +896,19 @@ def test_account_without_balance(code, fun_info):
     assert outs
     for out in outs:
         assert not out.context.is_stuck()
+
+
+def test_jump_to_the_start_of_the_code(fun_info):
+    # JUMPDEST; GAS; PUSH2 5000; LT; PUSH1 0; JUMPI; STOP: loops while gas > 5000
+    out = run("5b5a611388106000570000", fun_info, tx_gas_limit=10_000)
+    # the last reading is at most 5000, less than a turn (22 gas) under it; the
+    # instructions after it take 19
+    assert 5000 + 19 <= used(out, 10_000) < 5000 + 19 + 22
+
+
+def test_stipend_comes_back_without_enough_balance(fun_info):
+    # CALL(0, OTHER, 200) with a balance of 100: the call is not made
+    code = call(OTHER, push(0), value=200) + "00"
+    [out] = [out for out in run_all(code, fun_info) if top(out) == 0]
+    # the access, the value and the new account are paid; the stipend is not kept
+    assert used(out) == 7 * 3 + 2600 + 9000 + 25000 - 2300
