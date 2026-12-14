@@ -33,6 +33,20 @@ All notable changes to dolmos are documented here. The format follows
     persists
   - needs `--gas-model symbolic`, the default
 
+### Fixed
+
+- `--gas-model metered`, Amsterdam: a `CREATE` or `CREATE2` to an address that
+  already exists, such as a counterfactual account funded before its deployment, no
+  longer pays the state gas of a new account (EIP-8037). The account is charged once
+  its address is known, after the balance of the creator is checked, and before the
+  gas of its frame is set aside.
+- `--gas-model metered`: when the gas of a creation is symbolic and may not cover
+  the deposit of its code, the path splits, and the failure of the creation is
+  explored. It was assumed to succeed, with a warning.
+- `--gas-model metered`: a `CREATE`, a `SELFDESTRUCT` or a `CALL` with value whose
+  account has no balance yet no longer stops the path with `Z3 expression expected`.
+  It happened as soon as the balance of the account had never been written.
+
 ## [0.5.0] - 2026-12-04
 
 ### Added

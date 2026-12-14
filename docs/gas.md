@@ -77,6 +77,11 @@ From Amsterdam, creating state is paid in state gas: 64 bytes for a new storage
 slot, 120 for a new account, and each byte of deployed code, at
 `cost_per_state_byte`.
 
+A `CREATE` or `CREATE2` pays for its account only if the address does not exist
+yet. An address that already holds a balance, such as a counterfactual account
+funded before its deployment, only pays for its code. On a collision, the account
+exists: nothing is paid for it, and the gas set aside for the creation is spent.
+
 - The gas of the transaction above `tx_max_gas_limit` is the **state gas
   reservoir**. With the default `--tx-gas-limit`, a transaction has `2**24` gas to
   execute and about a billion in the reservoir; with `--tx-gas-limit 16777216` or
@@ -106,6 +111,10 @@ one branch runs out of gas, the other continues under the constraint that it doe
 not. So `call{gas: g}` with a symbolic `g` gives a path where the call succeeds,
 constrained by the least gas that the callee needs, and paths where it fails.
 
+A creation splits the same way when its code is stored: on one path the frame of the
+creation pays for the code, on the other it cannot, the creation fails and `CREATE`
+or `CREATE2` returns 0, with the 64th of the gas that the creator kept.
+
 The metered model makes paths more numerous and queries heavier. Use it for the
 properties that are about gas.
 
@@ -126,11 +135,8 @@ properties that are about gas.
 - **Precompiles**: `MODEXP` is charged its minimum cost, and the BLS12-381 and
   P256VERIFY precompiles are not supported by dolmos. A precompile call whose gas is
   symbolic and may be insufficient is assumed to have enough (with a warning).
-- **Code deposit**: when the gas left of a creation is symbolic and may not cover
-  the code, the creation is assumed to succeed (with a warning).
 - **Account existence**: an account without code exists if its balance is not zero;
-  its nonce is not modeled. The destination of a `CREATE` is assumed not to exist
-  (it could hold a balance, and its creation would then not be paid).
+  its nonce is not modeled, nor a collision on storage alone (EIP-7610).
 - **EIP-7702 delegations** and their access costs.
 - **Cheatcodes** cost nothing beyond the call.
 - Memory offsets and the sizes of copies, hashes, logs and call data must be

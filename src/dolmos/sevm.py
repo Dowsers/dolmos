@@ -3586,6 +3586,9 @@ class SEVM:
             ex.context.trace.append(subcall)
 
             if self.gas is not None:
+                # the account exists: its creation is not paid, and the gas set
+                # aside for the frame is spent
+                self.gas.charge_create_account(ex, stack, new_addr, collision=True)
                 self.gas.consume_pending(ex)
 
             if expected is not None:
@@ -3599,6 +3602,11 @@ class SEVM:
 
         for addr in ex.code:
             ex.path.append(new_addr != addr)  # ensure new address is fresh
+
+        # --gas-model metered: the creation of the account is paid if the address
+        # does not exist yet, which must be known before it is given code and value
+        if self.gas is not None:
+            self.gas.charge_create_account(ex, stack, new_addr, collision=False)
 
         # backup current state
         orig_code = ex.code.copy()
@@ -3630,35 +3638,9 @@ class SEVM:
         gas = self.gas
         pending_gas = gas.enter(ex, sub_context) if gas is not None else None
 
-        def callback(new_ex: Exec, stack):
-            subcall = new_ex.context
-
-            # continue execution in the context of the parent
-            # pessimistic copy because the subcall results may diverge
-            new_ex.context = deepcopy(ex.context)
-            new_ex.context.trace.append(subcall)
-            new_ex.callback = ex.callback
-
-            # restore vm state
-            new_ex.pgm = ex.pgm
-            new_ex.pc = ex.pc
-            new_ex.insn = ex.insn
-            new_ex.st = deepcopy(ex.st)
-            new_ex.jumpis = deepcopy(ex.jumpis)
-            new_ex.loop_snapshots = dict(ex.loop_snapshots)
-
-            if subcall.is_stuck():
-                # internal errors abort the current path,
-                stack.completed_paths += 1
-                yield new_ex
-                return
-
+        def settle(new_ex: Exec, subcall: CallContext, stack) -> None:
+            """the creation is over: back in the frame of the creator"""
             if gas is not None:
-                # storing the code is paid by the frame of the creation
-                if subcall.output.error is None and not gas.charge_code_deposit(
-                    new_ex, subcall
-                ):
-                    subcall.output.error = OutOfGasError("gas: code deposit")
                 gas.leave(new_ex.context.gas, subcall, pending_gas)
 
             if subcall.output.error is None:
@@ -3701,6 +3683,55 @@ class SEVM:
             # add to worklist
             new_ex.advance()
             stack.push(new_ex)
+
+        def callback(new_ex: Exec, stack):
+            subcall = new_ex.context
+
+            # continue execution in the context of the parent
+            # pessimistic copy because the subcall results may diverge
+            new_ex.context = deepcopy(ex.context)
+            new_ex.context.trace.append(subcall)
+            new_ex.callback = ex.callback
+
+            # restore vm state
+            new_ex.pgm = ex.pgm
+            new_ex.pc = ex.pc
+            new_ex.insn = ex.insn
+            new_ex.st = deepcopy(ex.st)
+            new_ex.jumpis = deepcopy(ex.jumpis)
+            new_ex.loop_snapshots = dict(ex.loop_snapshots)
+
+            if subcall.is_stuck():
+                # internal errors abort the current path,
+                stack.completed_paths += 1
+                yield new_ex
+                return
+
+            if gas is not None and subcall.output.error is None:
+                # storing the code is paid by the frame of the creation, which
+                # fails if it cannot
+                enough = gas.can_deposit_code(new_ex, subcall)
+                if enough is not True and enough is not False:
+                    # it depends on the path: a branch where the creation fails
+                    fail_ex = self.create_branch(new_ex, Not(enough), new_ex.pc)
+                    fail_subcall = fail_ex.context.replace_last_subcall()
+                    fail_subcall.output = CallOutput(
+                        data=ByteVec(), error=OutOfGasError("gas: code deposit")
+                    )
+                    fail_subcall.gas = subcall.gas.copy()
+                    settle(fail_ex, fail_subcall, stack)
+
+                    new_ex.path.append(enough, branching=True)
+                    enough = True
+
+                if enough:
+                    gas.charge_code_deposit(subcall)
+                else:
+                    subcall.output = CallOutput(
+                        data=ByteVec(), error=OutOfGasError("gas: code deposit")
+                    )
+
+            settle(new_ex, subcall, stack)
 
         sub_ex = Exec(
             code=ex.code,

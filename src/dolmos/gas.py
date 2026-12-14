@@ -414,6 +414,9 @@ class PendingCall:
     forwarded: Amount  # taken from the gas left of the caller
     stipend: Amount  # given for free to the callee, when the call has a value
     state: Amount  # state gas charged for the creation of the account
+    # a creation: the gas of the frame at the start of the instruction, until its
+    # address is known (see charge_create_account)
+    start: tuple | None = None
 
 
 class GasMeter:
@@ -820,7 +823,7 @@ class GasModel:
                 return False
         if is_bv_value(account) and account.as_long() in PRECOMPILE_ADDRESSES:
             return False
-        return _all(simplify(ex.balance_of(account)) == con(0))
+        return _all(as_term(ex.balance_of(account)) == con(0))
 
     #
     # instructions
@@ -1030,7 +1033,7 @@ class GasModel:
         # a warm beneficiary costs nothing
         access, warm = self.account_access(meter, beneficiary, warm_cost=0)
 
-        has_balance = _not(_all(simplify(ex.balance_of(ex.this())) == con(0)))
+        has_balance = _not(_all(as_term(ex.balance_of(ex.this())) == con(0)))
         creates = _all(has_balance, self.is_dead(ex, beneficiary))
 
         cost = add(amount(schedule.selfdestruct), access)
@@ -1062,12 +1065,31 @@ class GasModel:
         memory_words = self.expand(meter, meter.memory_words, loc, size)
         start = self._pay(ex, meter, stack, amount(cost), memory_words)
 
-        # the creation of the account is paid in state gas, before the gas of the
-        # creation is set aside; it comes back if the creation fails (EIP-8037)
+        # nothing is set aside yet: the creation of the account and the gas of its
+        # frame depend on its address, see charge_create_account
+        meter.pending = PendingCall(NO_GAS, NO_GAS, NO_GAS, start)
+
+    def charge_create_account(self, ex, stack, address, collision: bool) -> None:
+        """
+        Charges a CREATE or CREATE2 once the address of the new account is known and
+        the balance of the creator is checked, then sets aside the gas of its frame:
+        all but one 64th of the gas left (EIP-150).
+
+        From Amsterdam, the creation of the account is paid in state gas, unless the
+        account already exists (EIP-8037): it has a balance, as an address funded
+        before its deployment, or code, as on a collision. The state gas comes back if
+        the creation fails.
+        """
+        meter = self.meter_of(ex)
+        pending = meter.pending
+        if pending is None or pending.start is None:
+            raise DolmosException("gas: no pending creation")
+
         state_cost = NO_GAS
-        if self.has_state_gas:
-            state_cost = amount(schedule.state_new_account)
-            self.charge_state(ex, stack, state_cost, start)
+        if self.has_state_gas and not collision:
+            creates = self.is_dead(ex, address)
+            state_cost = ite(creates, amount(self.schedule.state_new_account), NO_GAS)
+            self.charge_state(ex, stack, state_cost, pending.start)
 
         forwarded = all_but_one_64th(meter.left)
         meter.left = sub(meter.left, forwarded)
@@ -1135,10 +1157,11 @@ class GasModel:
         meter.warm_addresses = warm
         meter.charged_pc = pc
 
-    def charge_code_deposit(self, ex, subcall) -> bool:
+    def code_deposit(self, subcall) -> tuple[Amount, Amount, Amount]:
         """
-        Charges the frame of a successful creation for the code that it returns.
-        Returns False if the frame cannot pay: the creation then fails.
+        What the frame of a successful creation pays for the code that it returns:
+        the gas of the deposit, and the state gas of the code, as what is taken from
+        the gas left and what is taken from the reservoir.
         """
         schedule = self.schedule
         child: GasMeter = subcall.gas
@@ -1149,24 +1172,38 @@ class GasModel:
         )
         state_cost = amount(schedule.cost_per_state_byte * size)
         from_reservoir = minimum(state_cost, child.reservoir)
-        rest = sub(state_cost, from_reservoir)
-        total = add(cost, rest)
+        return cost, sub(state_cost, from_reservoir), from_reservoir
 
+    def can_deposit_code(self, ex, subcall):
+        """
+        Whether the frame of a successful creation can pay for the code that it
+        returns: True, False, or the condition under which it can when both cases are
+        possible on the path. The creation fails when it cannot; in the last case, the
+        caller splits the path.
+        """
+        child: GasMeter = subcall.gas
+        cost, from_left, _ = self.code_deposit(subcall)
+        total = add(cost, from_left)
+
+        if total.hi <= child.left.lo:
+            return True
         if total.lo > child.left.hi:
             return False
 
-        if total.hi > child.left.lo:
-            warn(
-                "gas: a contract creation may run out of gas when its code is stored; "
-                "this case is not explored",
-                allow_duplicate=False,
-            )
-            ex.path.append(ULE(total.z3(), child.left.z3()))
+        enough = simplify(ULE(total.z3(), child.left.z3()))
+        if is_true(enough) or ex.check(Not(enough)) == unsat:
+            return True
+        if is_false(enough) or ex.check(enough) == unsat:
+            return False
+        return enough
 
-        child.left = sub(child.left, total)
+    def charge_code_deposit(self, subcall) -> None:
+        """Charges the frame of a creation that can pay for the code that it returns."""
+        child: GasMeter = subcall.gas
+        cost, from_left, from_reservoir = self.code_deposit(subcall)
+        child.left = sub(child.left, add(cost, from_left))
         child.reservoir = sub(child.reservoir, from_reservoir)
-        child.state_from_left = add(child.state_from_left, rest)
-        return True
+        child.state_from_left = add(child.state_from_left, from_left)
 
 
 DYNAMIC = {
