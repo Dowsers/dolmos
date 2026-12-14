@@ -60,8 +60,8 @@ to itself, plus what it received afterwards.
 ## What does not change
 
 - **Contract size ([EIP-7954](https://eips.ethereum.org/EIPS/eip-7954)).** dolmos
-  does not enforce the code size and initcode size limits in any version, so the
-  new limits (64 KiB and 128 KiB) need nothing.
+  enforces the new limits from Amsterdam: 64 KiB of code and 128 KiB of initcode, in
+  place of 24576 and 49152 bytes. `--code-size-limit` sets another limit.
 - **Deterministic factory ([EIP-7997](https://eips.ethereum.org/EIPS/eip-7997)).**
   The factory at `0x4e59b44847b379578588920cA78FbF26c0B4956C` is not predeployed.
   A test that relies on it has to deploy it, e.g. with `vm.etch`.

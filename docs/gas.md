@@ -127,11 +127,12 @@ properties that are about gas.
 
 ## What is not modeled
 
-- **Validation.** The costs are unit-tested against the numbers of the EIPs, and
-  the model was compared by reading with the reference implementation
-  (`ethereum/execution-specs`, branch `forks/amsterdam`). It has not been executed
-  against the reference implementation or the state tests, nor on a foundry
-  project: do that before relying on a gas figure to the unit.
+- **Validation.** The schedule of Amsterdam is checked against the state tests of
+  `ethereum/execution-specs`: each transaction is run by dolmos, and its status, the
+  storage that it leaves and the gas that it uses are compared with the fixture, to
+  the unit. See [benchmarks/statetests](../benchmarks/statetests/README.md) for the
+  results, and for what the tests need that dolmos does not have. The schedule of
+  Berlin to Osaka is only unit-tested against the numbers of the EIPs.
 - **Refunds** (the refund counter of `SSTORE`): they are applied at the end of a
   transaction and are not visible to contracts. The state gas that comes back
   during execution is modeled.
@@ -148,4 +149,3 @@ properties that are about gas.
 - **Cheatcodes** cost nothing beyond the call.
 - Memory offsets and the sizes of copies, hashes, logs and call data must be
   concrete for an instruction to be charged.
-- A call that exceeds the depth limit consumes the gas that it was given.

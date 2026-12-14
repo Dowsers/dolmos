@@ -892,6 +892,8 @@ class GasModel:
                 return False
         if is_bv_value(account) and account.as_long() in PRECOMPILE_ADDRESSES:
             return False
+        if ex.nonce_of(account) != 0:
+            return False
         return _all(as_term(ex.balance_of(account)) == con(0))
 
     #

@@ -183,6 +183,14 @@ class InvalidContractPrefix(ExceptionalHalt):
     pass
 
 
+class NonceOverflow(ExceptionalHalt):
+    """
+    A creation that is not made, because the nonce of its creator is at its maximum
+    """
+
+    pass
+
+
 class AddressCollision(ExceptionalHalt):
     """
     Raised when trying to deploy into a non-empty address

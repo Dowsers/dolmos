@@ -150,14 +150,17 @@ from dolmos.exceptions import (
     InfeasiblePath,
     InjectedCallFailure,
     InsufficientFunds,
+    InvalidContractPrefix,
     InvalidJumpDestError,
     InvalidOpcode,
     MessageDepthLimitError,
+    NonceOverflow,
     NotConcreteError,
     OutOfBoundsRead,
     OutOfGasError,
     PathEndingException,
     Revert,
+    StackOverflowError,
     StackUnderflowError,
     WriteInStaticContext,
 )
@@ -272,6 +275,17 @@ from dolmos.zfast import (
 )
 
 EMPTY_BYTES = ByteVec()
+
+# the most words that the stack of a frame holds
+STACK_LIMIT = 1024
+
+# the most bytes of code that an account holds (EIP-170, EIP-7954 from Amsterdam);
+# the initcode of a creation can be twice as long (EIP-3860, from Shanghai)
+MAX_CODE_SIZE = 0x6000
+MAX_CODE_SIZE_AMSTERDAM = 0x10000
+
+# a creator whose nonce is at its maximum cannot create (EIP-2681)
+MAX_NONCE = 2**64 - 1
 EMPTY_KECCAK = 0xC5D2460186F7233C927E7DB2DCC703C0E500B653CA82273B7BFAD8045D85A470
 Z3_ZERO, Z3_ONE = con(0), con(1)
 MAX_CALL_DEPTH = 1024
@@ -314,6 +328,15 @@ CHEATCODE_ADDRESSES: tuple[BV, ...] = (
     svm_cheat_code.address,
     console.address,
 )
+
+
+def starts_with_ef(subcall: "CallContext") -> bool:
+    """whether a creation that succeeded returns code that starts with 0xEF (EIP-3541)"""
+    output = subcall.output
+    if output.error is not None or output.data is None or len(output.data) == 0:
+        return False
+    first = unbox_int(output.data.get_byte(0))
+    return isinstance(first, int) and first == 0xEF
 
 
 def is_test_contract(address) -> bool:
@@ -779,10 +802,14 @@ class State:
     def push(self, v: Bool | BV) -> None:
         type_v = type(v)
         assert type_v is BV and v.size == 256 or type_v is Bool
+        if len(self.stack) >= STACK_LIMIT:
+            raise StackOverflowError()
         self.stack.append(v)
 
     def push_any(self, v: Any) -> None:
         # wraps any value in a 256-bit BitVec
+        if len(self.stack) >= STACK_LIMIT:
+            raise StackOverflowError()
         self.stack.append(BV(v, size=256))
 
     def set_top(self, v: Bool | BV) -> None:
@@ -830,6 +857,8 @@ class State:
             raise StackUnderflowError() from e
 
     def dup(self, n: int) -> None:
+        if len(self.stack) >= STACK_LIMIT:
+            raise StackOverflowError()
         try:
             self.stack.append(self.stack[-n])
         except IndexError as e:
@@ -2566,6 +2595,17 @@ class SEVM:
         self.evm_version = resolve_evm_version(self.options.evm_version)
         self.unavailable_opcodes = unavailable_opcodes(self.evm_version)
         self.eip6780 = is_at_least(self.evm_version, "cancun")
+        self.eip3541 = is_at_least(self.evm_version, "london")
+
+        # --code-size-limit: by default, the limit of the EVM version
+        amsterdam_sizes = is_at_least(self.evm_version, "amsterdam")
+        self.max_code_size: int = self.options.code_size_limit or (
+            MAX_CODE_SIZE_AMSTERDAM if amsterdam_sizes else MAX_CODE_SIZE
+        )
+        shanghai = is_at_least(self.evm_version, "shanghai")
+        self.max_initcode_size: int | None = (
+            2 * self.max_code_size if shanghai else None
+        )
 
         # Amsterdam (Glamsterdam): ETH transfers emit a log (EIP-7708), and
         # SELFDESTRUCT no longer burns the balance (EIP-8246)
@@ -3196,6 +3236,7 @@ class SEVM:
             orig_storage = deepcopy(ex.storage)
             orig_transient_storage = deepcopy(ex.transient_storage)
             orig_balance = ex.balance
+            orig_nonces = dict(ex.nonces)
 
             # transfer msg.value
             send_callvalue()
@@ -3259,6 +3300,7 @@ class SEVM:
                     new_ex.storage = deepcopy(orig_storage)
                     new_ex.transient_storage = deepcopy(orig_transient_storage)
                     new_ex.balance = orig_balance
+                    new_ex.nonces = defaultdict(int, orig_nonces)
 
                 if expected is not None:
                     new_ex = self.resolve_expectations(
@@ -3526,6 +3568,10 @@ class SEVM:
         if op == OP_CREATE2:
             salt = ex.st.pop()
 
+        # an initcode over the limit halts the frame of the creator (EIP-3860)
+        if self.max_initcode_size is not None and size > self.max_initcode_size:
+            raise OutOfGasError(f"initcode of {size} bytes > {self.max_initcode_size}")
+
         # check if there is an active prank
         pranked_caller, pranked_origin = ex.resolve_prank(con_addr(0))
 
@@ -3542,7 +3588,8 @@ class SEVM:
 
             if is_bv(create_hexcode):
                 create_hexcode = simplify(create_hexcode)
-            else:
+            elif len(create_hexcode) > 0:
+                # an empty initcode stays as bytes: there is no bit-vector of size 0
                 create_hexcode = bytes_to_bv_value(create_hexcode)
 
             code_hash = ex.sha3_data(create_hexcode)
@@ -3558,9 +3605,7 @@ class SEVM:
         else:
             raise DolmosException(f"Unknown CREATE opcode: {op}")
 
-        # both CREATE and CREATE2 increment the creator's nonce,
-        # regardless of whether the creation succeeds
-        ex.bump_nonce(pranked_caller)
+        creator_nonce = ex.nonce_of(pranked_caller)
 
         message = Message(
             target=new_addr,
@@ -3579,8 +3624,32 @@ class SEVM:
             pranked_caller, value, message, ex, stack, expected
         )
 
-        if new_addr in ex.code:
-            # address conflicts don't revert, they push 0 on the stack and continue
+        if creator_nonce >= MAX_NONCE:
+            # the nonce of the creator cannot be incremented (EIP-2681): the
+            # creation is not made, as when the balance is not enough
+            ex.st.push(ZERO)
+            subcall = CallContext(message=message, depth=ex.context.depth + 1)
+            subcall.output.data = ByteVec()
+            subcall.output.error = NonceOverflow()
+            ex.context.trace.append(subcall)
+            if self.gas is not None:
+                self.gas.cancel_pending(ex)
+            if expected is not None:
+                ex = self.resolve_expectations(ex, stack, expected, True)
+                if ex is None:
+                    return
+            ex.advance()
+            stack.push(ex)
+            return
+
+        # CREATE and CREATE2 increment the nonce of the creator once the creation
+        # is made, whether or not it succeeds; not when it is not made, for lack
+        # of balance (the branch above)
+        ex.bump_nonce(pranked_caller)
+
+        if new_addr in ex.code or ex.nonce_of(new_addr) != 0:
+            # an account with code or a nonce is already there (EIP-684): address
+            # conflicts don't revert, they push 0 on the stack and continue
             ex.st.push(ZERO)
 
             # add a virtual subcontext to the trace for debugging purposes
@@ -3617,6 +3686,8 @@ class SEVM:
         orig_storage = deepcopy(ex.storage)
         orig_transient_storage = deepcopy(ex.transient_storage)
         orig_balance = ex.balance
+        # the nonce of the creator is already incremented, and stays so
+        orig_nonces = dict(ex.nonces)
 
         # setup new account
         ex.set_code(new_addr, Contract(b""))  # existing code must be empty
@@ -3676,6 +3747,7 @@ class SEVM:
                 new_ex.storage = deepcopy(orig_storage)
                 new_ex.transient_storage = deepcopy(orig_transient_storage)
                 new_ex.balance = orig_balance
+                new_ex.nonces = defaultdict(int, orig_nonces)
 
             if expected is not None:
                 new_ex = self.resolve_expectations(
@@ -3710,6 +3782,25 @@ class SEVM:
                 stack.completed_paths += 1
                 yield new_ex
                 return
+
+            created = subcall.output
+            if (
+                created.error is None
+                and created.data is not None
+                and len(created.data) > self.max_code_size
+            ):
+                # code over the limit is not stored: the creation halts (EIP-170)
+                size = len(created.data)
+                subcall.output = CallOutput(
+                    data=ByteVec(),
+                    error=OutOfGasError(f"code of {size} bytes > {self.max_code_size}"),
+                )
+
+            if self.eip3541 and starts_with_ef(subcall):
+                # code that starts with 0xEF is rejected: the creation halts
+                subcall.output = CallOutput(
+                    data=ByteVec(), error=InvalidContractPrefix()
+                )
 
             if gas is not None and subcall.output.error is None:
                 # storing the code is paid by the frame of the creation, which

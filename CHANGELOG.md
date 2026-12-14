@@ -42,6 +42,10 @@ All notable changes to dolmos are documented here. The format follows
   ERC-4337 `EntryPoint`, the Uniswap V2 factory), each with a property that dolmos
   proves under Osaka and refutes under Amsterdam, and controls that hold under both.
 
+- [benchmarks/statetests](benchmarks/statetests/README.md) runs the state tests of
+  `ethereum/execution-specs` on the metered gas model, and compares the status, the
+  storage and the gas used of each transaction with the fixture.
+
 ### Changed
 
 - `--gas-model metered`: a frame whose gas is symbolic makes one out-of-gas path
@@ -62,6 +66,26 @@ All notable changes to dolmos are documented here. The format follows
   explored. It was assumed to succeed, with a warning.
 - `--gas-model metered`: a `JUMP`, or a `JUMPI` whose condition is concrete, pays for
   the `JUMPDEST` where it lands. The gas of a path was one short per jump taken.
+- `--gas-model metered`: a jump to the first instruction of the code (pc 0) fell
+  through to the next instruction, since a jump lands on its `JUMPDEST`.
+- `--gas-model metered`: a `CALL` with value that is not made, for lack of balance,
+  gives the stipend back with the gas of the call. It kept 2300 gas.
+- `CREATE2` with an empty initcode no longer stops the path with a Z3 error.
+- Code that starts with `0xEF` is rejected at its creation, from London (EIP-3541).
+- A creation collides with an account that has a nonce and no code (EIP-684), and
+  the nonces changed by a frame that fails are restored: a creation that fails leaves
+  no nonce at its address, and the creator of a reverted frame keeps its nonce.
+- `--gas-model metered`: an account with a nonce and no balance exists. Sending value
+  to it, or selfdestructing to it, was charged as the creation of an account.
+- The limits of the EVM that make a frame or a creation fail are enforced:
+  - the stack holds 1024 words: a push on a full stack halts the frame
+  - code over 24576 bytes is not stored (EIP-170), 65536 from Amsterdam (EIP-7954),
+    and a creation whose initcode is over twice that halts its creator, from Shanghai
+    (EIP-3860). `--code-size-limit` sets another limit. The test contract itself is
+    not limited
+  - a creator whose nonce is at its maximum cannot create (EIP-2681)
+  - a creation that is not made, for lack of balance, no longer increments the nonce
+    of its creator
 - `--gas-model metered`: the address of a created account is warm after `CREATE` or
   `CREATE2` (EIP-2929). The first call to a contract that was just created, such as
   the initialization of a proxy by its factory, was charged a cold access.

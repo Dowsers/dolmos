@@ -427,6 +427,13 @@ class Config:
         metavar="GAS",
     )
 
+    code_size_limit: int = arg(
+        help="the most bytes of code that a creation can store, and half the most bytes of initcode "
+        "(default: the limit of the EVM version, 24576, or 65536 from amsterdam)",
+        global_default=0,
+        metavar="BYTES",
+    )
+
     gas_params: str = arg(
         help="override parameters of the gas schedule with --gas-model metered, e.g. cost_per_state_byte=1174,cold_account_access=3000",
         global_default="",
