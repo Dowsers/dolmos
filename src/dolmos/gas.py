@@ -62,7 +62,6 @@ from dolmos.logs import warn
 from dolmos.utils import EVM, con, con_addr, uint160
 from dolmos.zfast import (
     UGE,
-    UGT,
     ULE,
     And,
     If,
@@ -225,6 +224,9 @@ for _cost, _names in (
         STATIC_COST[getattr(EVM, _name)] = _cost
 for _opcode in range(EVM.PUSH1, EVM.SWAP16 + 1):  # PUSH1..PUSH32, DUP1..16, SWAP1..16
     STATIC_COST[_opcode] = 3
+
+# instructions that end a frame without an error
+FRAME_ENDS = frozenset((EVM.STOP, EVM.RETURN, EVM.REVERT, EVM.SELFDESTRUCT))
 
 # precompiles whose address is warm from the start of the transaction (EIP-2929):
 # 0x01..0x11 (up to the BLS12-381 precompiles of Prague) and P256VERIFY (Osaka)
@@ -440,6 +442,10 @@ class GasMeter:
         "pending",
         "charged_pc",
         "out_of_gas_pc",
+        # conditions under which the frame has not run out of gas so far, when that
+        # depends on the path: see GasModel.require
+        "deferred",
+        "spending",
     )
 
     def __init__(self, left: Amount, reservoir: Amount = NO_GAS) -> None:
@@ -470,6 +476,11 @@ class GasMeter:
 
         # set in the branch where the instruction at this pc runs out of gas
         self.out_of_gas_pc = -1
+
+        # conditions that are not in the path yet, and the charges that the next one
+        # is made of: (gas left before them, their sum, gas left after them)
+        self.deferred: tuple = ()
+        self.spending: tuple | None = None
 
     def copy(self) -> "GasMeter":
         new = GasMeter.__new__(GasMeter)
@@ -696,55 +707,98 @@ class GasModel:
     # charging
     #
 
-    def require(self, ex, stack, cost: Amount, start) -> None:
+    def require(self, ex, stack, cost: Amount, start=None) -> None:
         """
-        Halts the frame with an out-of-gas error if it cannot pay `cost`. If that
-        depends on the path, splits the path: the out-of-gas case is a new branch that
-        executes the instruction again and halts there.
+        Halts the frame with an out-of-gas error if it cannot pay `cost`.
+
+        If that depends on the path, the frame goes on as if it could, and the
+        condition is kept aside: a frame that runs out of gas has the same outcome
+        wherever it does (it fails, keeps no gas and its effects are dropped), so one
+        branch per frame is enough for all the instructions where it may happen. It is
+        created when the frame ends: see settle_deferred.
         """
         meter: GasMeter = ex.context.gas
         left = meter.left
 
         if cost.hi <= left.lo:
             return
-
         if cost.lo > left.hi:
             raise OutOfGasError(f"gas: {cost} > {left}")
 
-        out_of_gas = simplify(UGT(cost.z3(), left.z3()))
-        if is_false(out_of_gas):
+        enough = simplify(ULE(cost.z3(), left.z3()))
+        if is_true(enough):
             return
-        enough = Not(out_of_gas)
-
-        if is_true(out_of_gas) or ex.check(enough) == unsat:
+        if is_false(enough):
             raise OutOfGasError(f"gas: {cost} > {left}")
 
+        self._close(meter)
+        meter.deferred += (enough,)
+
+    def charge(self, ex, stack, cost: Amount, start=None) -> None:
+        meter: GasMeter = ex.context.gas
+        left = meter.left
+
+        if cost.hi <= left.lo:
+            meter.left = sub(left, cost)
+            return
+        if cost.lo > left.hi:
+            raise OutOfGasError(f"gas: {cost} > {left}")
+
+        # it depends on the path. Charges that follow each other make one condition:
+        # their sum is not more than the gas left before the first of them
+        spending = meter.spending
+        if spending is not None and spending[2] is left:
+            first, spent = spending[0], add(spending[1], cost)
+        else:
+            self._close(meter)
+            first, spent = left, cost
+        meter.left = sub(left, cost)
+        meter.spending = (first, spent, meter.left)
+
+    def _close(self, meter: GasMeter) -> None:
+        spending = meter.spending
+        if spending is None:
+            return
+        first, spent, _ = spending
+        meter.spending = None
+        enough = simplify(ULE(spent.z3(), first.z3()))
+        if not is_true(enough):
+            meter.deferred += (enough,)
+
+    def settle_deferred(self, ex, stack) -> None:
+        """
+        The frame is about to end without an error: splits the path if the frame may
+        have run out of gas before. The out-of-gas case is a new branch that executes
+        the current instruction again and halts there.
+        """
+        meter: GasMeter = ex.context.gas
+        self._close(meter)
+        conds = meter.deferred
+        if not conds:
+            return
+        meter.deferred = ()
+
+        enough = conds[0] if len(conds) == 1 else And(*conds)
+        if ex.check(enough) == unsat:
+            raise OutOfGasError("gas: out of gas")
+
+        out_of_gas = Not(enough)
         if ex.check(out_of_gas) != unsat:
             branch = self.sevm.create_branch(ex, out_of_gas, ex.pc)
-            branch_meter: GasMeter = branch.context.gas
-            branch_meter.left, branch_meter.reservoir, branch_meter.state_from_left = (
-                start
-            )
-            branch_meter.out_of_gas_pc = ex.pc
+            branch.context.gas.out_of_gas_pc = ex.pc
             stack.push(branch)
 
         ex.path.append(enough, branching=True)
 
-    def charge(self, ex, stack, cost: Amount, start) -> None:
-        self.require(ex, stack, cost, start)
-        meter: GasMeter = ex.context.gas
-        meter.left = sub(meter.left, cost)
-
-    def charge_state(self, ex, stack, cost: Amount, start) -> None:
+    def charge_state(self, ex, stack, cost: Amount, start=None) -> None:
         """State gas is paid from the reservoir first, then from the gas left."""
         if cost.hi == 0:
             return
         meter: GasMeter = ex.context.gas
         from_reservoir = minimum(cost, meter.reservoir)
         rest = sub(cost, from_reservoir)
-        self.require(ex, stack, rest, start)
+        self.charge(ex, stack, rest, start)
         meter.reservoir = sub(meter.reservoir, from_reservoir)
-        meter.left = sub(meter.left, rest)
         meter.state_from_left = add(meter.state_from_left, rest)
 
     def refill(self, meter: GasMeter, credit: Amount) -> None:
@@ -862,6 +916,9 @@ class GasModel:
                 self.charge(ex, stack, amount(cost), start)
         else:
             handler(self, ex, meter, opcode, stack)
+
+        if opcode in FRAME_ENDS and (meter.deferred or meter.spending):
+            self.settle_deferred(ex, stack)
 
         meter.charged_pc = pc
 

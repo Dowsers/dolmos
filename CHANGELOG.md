@@ -33,6 +33,14 @@ All notable changes to dolmos are documented here. The format follows
     persists
   - needs `--gas-model symbolic`, the default
 
+### Changed
+
+- `--gas-model metered`: a frame whose gas is symbolic makes one out-of-gas path
+  instead of one per instruction where it may run out of gas. The path is created
+  when the frame ends, and its condition is that the frame lacked gas for one of its
+  instructions. A contract of a few kilobytes called with a symbolic amount of gas
+  now takes a second; it did not finish before.
+
 ### Fixed
 
 - `--gas-model metered`, Amsterdam: a `CREATE` or `CREATE2` to an address that

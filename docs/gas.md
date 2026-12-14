@@ -105,11 +105,15 @@ Amounts of gas are symbolic when they depend on symbolic values: the cost of an
 `SSTORE` depends on the values of the slot, the cost of an access on whether a
 symbolic address or slot is already warm, the gas of a call on its gas argument.
 
-Each amount carries an interval that contains it, and the solver is only queried
-when the interval does not decide whether the frame can pay. The path then splits:
-one branch runs out of gas, the other continues under the constraint that it does
-not. So `call{gas: g}` with a symbolic `g` gives a path where the call succeeds,
-constrained by the least gas that the callee needs, and paths where it fails.
+Each amount carries an interval that contains it, and decides most of the time
+whether the frame can pay. When it does not, the frame goes on as if it could, and
+the path splits once, when the frame ends: one branch continues under the constraint
+that the frame had enough gas for all its instructions, on the other the frame runs
+out of gas. A frame that runs out of gas has the same outcome wherever it does (it
+fails, keeps no gas, and its effects are dropped), so one branch stands for all the
+instructions where it may happen. So `call{gas: g}` with a symbolic `g` gives a path
+where the call succeeds, constrained by the least gas that the callee needs, and a
+path where it fails.
 
 A creation splits the same way when its code is stored: on one path the frame of the
 creation pays for the code, on the other it cannot, the creation fails and `CREATE`
