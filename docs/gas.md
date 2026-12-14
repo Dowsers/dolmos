@@ -125,6 +125,19 @@ or `CREATE2` returns 0, with the 64th of the gas that the creator kept.
 The metered model makes paths more numerous and queries heavier. Use it for the
 properties that are about gas.
 
+## Concrete precompiles
+
+By default the result of `ecrecover`, of the curve operations and of `BLAKE2F` is an
+uninterpreted function of the input, so that a test can assume a signature without
+making one. `--concrete-precompiles` computes the result instead when the input of
+the call is concrete: `ecrecover`, `MODEXP`, `BLAKE2F`, the alt_bn128 curve
+(EIP-196, EIP-197), the KZG point evaluation (EIP-4844), the BLS12-381 operations
+(EIP-2537) and `P256VERIFY` (EIP-7951), with the failures of a node on an invalid
+input. A call whose input is symbolic is not affected.
+
+The pairing curves need the `py_ecc` package (`pip install dolmos[precompiles]`);
+without it they stay symbolic. `py_ecc` is slow: a pairing takes seconds.
+
 ## What is not modeled
 
 - **Validation.** The schedule of Amsterdam is checked against the state tests of
@@ -140,12 +153,17 @@ properties that are about gas.
   there is no transaction.
 - **Warm accounts at the start**: the sender, the called contract, the coinbase
   (from Shanghai) and the precompiles. A real transaction may have an access list.
-- **Precompiles**: `MODEXP` is charged its minimum cost, and the BLS12-381 and
-  P256VERIFY precompiles are not supported by dolmos. A precompile call whose gas is
-  symbolic and may be insufficient is assumed to have enough (with a warning).
+- **Precompiles**: a call whose input is concrete pays the exact cost of the
+  precompile, `MODEXP`, the BLS12-381 operations (EIP-2537) and `P256VERIFY`
+  (EIP-7951) included. With a symbolic input, the costs that depend on its content
+  are not known: `MODEXP` is charged its minimum, `BLAKE2F` and the BLS12-381
+  operations nothing. A precompile call whose gas is symbolic and may be
+  insufficient is assumed to have enough (with a warning).
 - **Account existence**: an account without code exists if its balance is not zero;
   its nonce is not modeled, nor a collision on storage alone (EIP-7610).
-- **EIP-7702 delegations** and their access costs.
+- **EIP-7702 authorizations**: there is no transaction to carry them. An account
+  whose code is a delegation designator (`0xef0100` and an address) is followed, from
+  Prague: a call to it runs the code of its delegate and pays for the access to both.
 - **Cheatcodes** cost nothing beyond the call.
 - Memory offsets and the sizes of copies, hashes, logs and call data must be
   concrete for an instruction to be charged.

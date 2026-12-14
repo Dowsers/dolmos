@@ -46,6 +46,15 @@ All notable changes to dolmos are documented here. The format follows
   `ethereum/execution-specs` on the metered gas model, and compares the status, the
   storage and the gas used of each transaction with the fixture.
 
+- `--concrete-precompiles`: computes the result of a precompile whose input is
+  concrete, in place of a symbolic value: `ecrecover`, `MODEXP`, `BLAKE2F`, the
+  alt_bn128 curve, the KZG point evaluation, the BLS12-381 operations (EIP-2537) and
+  `P256VERIFY` (EIP-7951). The curves need the optional `py_ecc` package
+  (`pip install dolmos[precompiles]`). See [docs/gas.md](docs/gas.md)
+- An account whose code is an EIP-7702 delegation designator runs the code of its
+  delegate when it is called, from Prague. With `--gas-model metered`, the call pays
+  for the access to the delegate.
+
 ### Changed
 
 - `--gas-model metered`: a frame whose gas is symbolic makes one out-of-gas path
@@ -77,6 +86,13 @@ All notable changes to dolmos are documented here. The format follows
   no nonce at its address, and the creator of a reverted frame keeps its nonce.
 - `--gas-model metered`: an account with a nonce and no balance exists. Sending value
   to it, or selfdestructing to it, was charged as the creation of an account.
+- `--gas-model metered`: a precompile called with a concrete input pays its exact
+  cost. `MODEXP` was charged its minimum, and the BLS12-381 and `P256VERIFY`
+  precompiles nothing.
+- A `CALLCODE` whose value exceeds the balance of the caller is not made. A path
+  where it succeeded was also explored.
+- The opcode `0xEF` halts its frame as an invalid opcode; the path stopped with
+  an error.
 - The limits of the EVM that make a frame or a creation fail are enforced:
   - the stack holds 1024 words: a push on a full stack halts the frame
   - code over 24576 bytes is not stored (EIP-170), 65536 from Amsterdam (EIP-7954),

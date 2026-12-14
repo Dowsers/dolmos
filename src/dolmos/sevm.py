@@ -21,7 +21,7 @@ from typing import (
 import xxhash
 from eth_hash.auto import keccak
 
-from dolmos import lasso, precompiles
+from dolmos import concrete_precompiles, lasso, precompiles
 from dolmos.bitvec import ONE, ZERO, is_power_of_two
 from dolmos.bitvec import DolmosBitVec as BV
 from dolmos.bitvec import DolmosBool as Bool
@@ -45,6 +45,7 @@ from dolmos.contract import (
     OP_BLOCKHASH,
     OP_BYTE,
     OP_CALL,
+    OP_CALLCODE,
     OP_CALLDATACOPY,
     OP_CALLDATALOAD,
     OP_CALLDATASIZE,
@@ -328,6 +329,21 @@ CHEATCODE_ADDRESSES: tuple[BV, ...] = (
     svm_cheat_code.address,
     console.address,
 )
+
+
+# the code of an account that delegates to another one (EIP-7702)
+DELEGATION_MARKER = bytes.fromhex("ef0100")
+DELEGATION_SIZE = 23
+
+
+def delegate_of(code: Contract | None) -> Address | None:
+    """the account whose code runs in place of a delegation designator (EIP-7702)"""
+    if code is None or len(code) != DELEGATION_SIZE:
+        return None
+    designator = code._fastcode
+    if not isinstance(designator, bytes) or designator[:3] != DELEGATION_MARKER:
+        return None
+    return con_addr(int.from_bytes(designator[3:], "big"))
 
 
 def starts_with_ef(subcall: "CallContext") -> bool:
@@ -2596,6 +2612,7 @@ class SEVM:
         self.unavailable_opcodes = unavailable_opcodes(self.evm_version)
         self.eip6780 = is_at_least(self.evm_version, "cancun")
         self.eip3541 = is_at_least(self.evm_version, "london")
+        self.eip7702 = is_at_least(self.evm_version, "prague")
 
         # --code-size-limit: by default, the limit of the EVM version
         amsterdam_sizes = is_at_least(self.evm_version, "amsterdam")
@@ -2643,6 +2660,44 @@ class SEVM:
         self.call_failure_limit: int = self.options.call_failure_limit
         # (code, failure, write) -> message, so that each is reported once per test
         self.failure_findings: dict[tuple[str, ...], str] = {}
+
+    def concrete_precompile(self, to: BV, arg: ByteVec) -> tuple[BV, ByteVec] | None:
+        """
+        With --concrete-precompiles, the exit code and the return data of a call to a
+        precompile whose input is concrete; None if they are not computed.
+        """
+        if not self.options.concrete_precompiles or not to.is_concrete:
+            return None
+        address = int(to)
+        if not (0 < address <= 0x11 or address == 0x100):
+            return None
+        data = arg.unwrap() if len(arg) else b""
+        if not isinstance(data, bytes):
+            return None
+        result = concrete_precompiles.evaluate(address, data)
+        if result is None:
+            return None
+        success, output = result
+        return (ONE if success else ZERO), ByteVec(output)
+
+    def delegate(self, ex: Exec, account: Address) -> Address | None:
+        """the account that `account` delegates to, from Prague (EIP-7702)"""
+        if not self.eip7702:
+            return None
+        return delegate_of(ex.code.get(account))
+
+    def code_to_run(self, ex: Exec, account: Address) -> Contract:
+        """
+        The code that a call to the account runs: its own, or the code of the
+        account that it delegates to (EIP-7702). A delegation is not followed
+        twice, and a delegation to a precompile or to an account without code
+        runs nothing.
+        """
+        delegate = self.delegate(ex, account)
+        if delegate is None:
+            return ex.code[account]
+        code = ex.code.get(delegate)
+        return code if code is not None else Contract(b"")
 
     def gas_finding(self, ex: Exec, code: ErrorCode, what: str) -> None:
         """
@@ -3220,11 +3275,17 @@ class SEVM:
         )
 
         def send_callvalue(condition: BoolRef | None = None) -> None:
-            # no balance update for CALLCODE which transfers to itself
             if op == OP_CALL:
                 # in a static context, the value is zero (see check_static_callvalue)
                 # NOTE: we cannot use `to_alias` here because it could be None
                 self.transfer_value(ex, pranked_caller, to, fund, condition)
+            elif op == OP_CALLCODE and fund != ZERO:
+                # no balance update for CALLCODE, which transfers to itself; but the
+                # balance must cover the value, as for CALL
+                enough = simplify(UGE(ex.balance_of(pranked_caller), fund.as_z3()))
+                if is_false(enough):
+                    raise InfeasiblePath("callcode: balance is not enough")
+                ex.path.append(enough)
 
         def call_known(to: Address) -> None:
             # --call-failure: a path where the call fails, from the state before it
@@ -3325,7 +3386,7 @@ class SEVM:
                 call_sequence=ex.call_sequence,
                 callback=callback,
                 #
-                pgm=ex.code[to],
+                pgm=self.code_to_run(ex, to),
                 pc=0,
                 st=State(),
                 jumpis={},
@@ -3348,8 +3409,13 @@ class SEVM:
             stack.push(sub_ex)
 
         def call_unknown() -> None:
+            # --concrete-precompiles: the result of a precompile on a concrete input
+            concrete = self.concrete_precompile(to, arg)
+            if concrete is not None:
+                exit_code, ret = concrete
+
             # ecrecover
-            if to == ECRECOVER_PRECOMPILE:
+            elif to == ECRECOVER_PRECOMPILE:
                 # TODO: explicitly return empty data in case of an error
                 # TODO: validate input and fork on error?
                 # - v in [27, 28]
@@ -4375,7 +4441,7 @@ class SEVM:
             call_sequence=pre_ex.call_sequence,  # pass by reference
             callback=None,
             #
-            pgm=pre_ex.code[message.target],
+            pgm=self.code_to_run(pre_ex, message.target),
             pc=0,
             st=State(),
             jumpis={},
@@ -5114,6 +5180,14 @@ class SEVM:
 
                 elif opcode == OP_SELFDESTRUCT:
                     self.selfdestruct(ex)
+                    yield from finalize(ex)
+                    continue
+
+                elif opcode == 0xEF:
+                    # reserved (EIP-3541): never an instruction. It is the first
+                    # byte of a delegation designator (EIP-7702), which is run as
+                    # code when a delegation points to another delegation
+                    ex.halt(data=ByteVec(), error=InvalidOpcode(opcode))
                     yield from finalize(ex)
                     continue
 

@@ -427,6 +427,13 @@ class Config:
         metavar="GAS",
     )
 
+    concrete_precompiles: bool = arg(
+        help="compute the result of a precompile when its input is concrete, in place of a symbolic "
+        "value: ecrecover, the alt_bn128 and BLS12-381 curves, BLAKE2F, point evaluation, P256VERIFY. "
+        "The curves need the py_ecc package",
+        global_default=False,
+    )
+
     code_size_limit: int = arg(
         help="the most bytes of code that a creation can store, and half the most bytes of initcode "
         "(default: the limit of the EVM version, 24576, or 65536 from amsterdam)",

@@ -26,6 +26,7 @@ See docs/gas.md for what is modeled, and what is not.
 
 from dataclasses import dataclass, fields, replace
 
+from dolmos import concrete_precompiles
 from dolmos.bitvec import ZERO
 from dolmos.bitvec import DolmosBitVec as BV
 from dolmos.bytevec import ByteVec
@@ -684,6 +685,14 @@ class GasModel:
             return 0
         address = int(to)
         num_words = words(len(arg))
+
+        # the exact cost, when the input is concrete
+        data = arg.unwrap() if len(arg) else b""
+        if isinstance(data, bytes):
+            exact = concrete_precompiles.cost(address, data, self.eip7883)
+            if exact is not None:
+                return exact
+
         match address:
             case 1:  # ecrecover
                 return 3000
@@ -1212,6 +1221,13 @@ class GasModel:
 
         cost, warm = self.account_access(meter, account)
         cost = add(cost, ite(has_value, amount(schedule.call_value), NO_GAS))
+
+        # the account whose code runs for a delegation is accessed too (EIP-7702)
+        if to_alias is not None:
+            delegate = self.sevm.delegate(ex, to_alias)
+            if delegate is not None:
+                delegate_cost, _ = self.account_access(meter, delegate)
+                cost = add(cost, delegate_cost)
 
         # a CALL that sends value to an account that does not exist creates it
         creates = False

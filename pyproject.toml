@@ -61,6 +61,10 @@ dolmos = "dolmos.__main__:main"
 #   pip install -e ".[dev]"
 # (see CONTRIBUTING.md for more details)
 [project.optional-dependencies]
+# the alt_bn128 and BLS12-381 curves of --concrete-precompiles
+precompiles = [
+    "py_ecc>=8.0.0",
+]
 dev = [
     "pre-commit>=4.0.1",
     "pytest>=8.3.4",
