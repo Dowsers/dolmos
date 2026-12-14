@@ -146,6 +146,14 @@ def holds(out, cond) -> bool:
     return solver.check() == unsat
 
 
+def reachable(out, gas: int) -> bool:
+    """whether the path is feasible when msg.value, used as an amount of gas, is `gas`"""
+    solver = Solver()
+    solver.add(*out.path.conditions)
+    solver.add(gas == VALUE)
+    return solver.check() != unsat
+
+
 def used(out, limit: int = LIMIT) -> int:
     """execution gas used by the top-level frame"""
     left = out.context.gas.left
@@ -415,6 +423,37 @@ def test_symbolic_gas_argument(fun_info):
             assert isinstance(subcall.output.error, OutOfGasError)
 
     assert results == {0, 1}
+
+
+def test_one_out_of_gas_path_per_frame(fun_info):
+    # a callee of 200 JUMPDESTs with msg.value gas: it may run out of gas at each of
+    # them, which makes one path, not 200
+    callee = "5b" * 200 + "00"
+    outs = run_all(call(OTHER, "34") + "00", fun_info, extra_code={OTHER: callee})
+
+    assert len(outs) == 2
+    [enough] = [out for out in outs if top(out) == 1]
+    [out_of_gas] = [out for out in outs if top(out) == 0]
+    assert holds(enough, UGE(VALUE, 200))
+    assert holds(out_of_gas, ULT(VALUE, 200))
+    assert reachable(enough, 200) and reachable(out_of_gas, 199)
+
+
+def test_out_of_gas_before_gas_comes_back(fun_info):
+    # SSTORE(0, 1); SSTORE(0, 0) with msg.value gas: the state gas of the slot comes
+    # back when it is cleared, but the frame must have had it, and more than the
+    # sentry of the second SSTORE
+    callee = "6001600055" + "6000600055" + "00"
+    outs = run_all(
+        call(OTHER, "34") + "00", fun_info, "amsterdam", extra_code={OTHER: callee}
+    )
+    least = 2 * 3 + (2100 + 10000) + STATE_SET + 2 * 3 + 2300 + 1
+
+    [enough] = [out for out in outs if top(out) == 1]
+    [out_of_gas] = [out for out in outs if top(out) == 0]
+    assert holds(enough, UGE(VALUE, least))
+    assert holds(out_of_gas, ULT(VALUE, least))
+    assert reachable(enough, least) and reachable(out_of_gas, least - 1)
 
 
 def test_create(fun_info):
@@ -797,16 +836,12 @@ def test_create2_code_deposit_out_of_gas(fun_info):
     rest = next(n for n in range(frame, 2 * frame) if n - n // 64 >= frame)
     least = before + rest
 
-    def reachable(out, gas: int) -> bool:
-        solver = Solver()
-        solver.add(*out.path.conditions)
-        solver.add(gas == VALUE)
-        return solver.check() != unsat
-
     def deposit_failed(out) -> bool:
         if out.context.output.error is not None:
             return False
         [call_to_factory] = out.context.subcalls()
+        if call_to_factory.output.error is not None:
+            return False
         creations = list(call_to_factory.subcalls())
         return (
             bool(creations) and str(creations[-1].output.error) == "gas: code deposit"
