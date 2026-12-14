@@ -100,3 +100,8 @@ dolmos --evm-version amsterdam --gas-model metered
 
 The schedule of Amsterdam then applies, with the state gas of EIP-8037 and its
 reservoir: see [gas.md](gas.md).
+
+[benchmarks/glamsterdam](../benchmarks/glamsterdam/README.md) runs published
+contracts this way (a forwarder, a Safe, the Optimism messenger, the ERC-4337
+EntryPoint, the Uniswap V2 factory), each with a property that holds under Osaka and
+that the repricing breaks.

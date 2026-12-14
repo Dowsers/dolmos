@@ -32,7 +32,8 @@ shows the calls that stop working with the Glamsterdam repricing.
 | Option | Default | |
 |---|---|---|
 | `--gas-model` | `symbolic` | `metered` to measure gas |
-| `--tx-gas-limit` | `2**30` | gas of each transaction (foundry's default `gas_limit`) |
+| `--tx-gas-limit` | `2**30` | gas of each test, as a transaction (foundry's default `gas_limit`) |
+| `--setup-gas-limit` | `2**30` | gas of `setUp()` and of the deployment of the test contract |
 | `--gas-params` | | overrides of the schedule, `name=value,name=value` |
 
 `setUp()`, the deployment of the test contract and each test function are one

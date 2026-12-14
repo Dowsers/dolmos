@@ -509,13 +509,18 @@ class GasModel:
         evm_version = sevm.evm_version
 
         self.schedule = schedule_for(evm_version, options.gas_params)
-        self.tx_gas_limit = options.tx_gas_limit
+        # setUp() and the deployment of the test contract have their own gas
+        name = sevm.fun_info.name
+        setup = name is None or name == "setUp" or name.startswith("setUpSymbolic")
+        option = "--setup-gas-limit" if setup else "--tx-gas-limit"
+        self.tx_gas_limit = options.setup_gas_limit if setup else options.tx_gas_limit
         if self.tx_gas_limit <= 0:
-            raise DolmosException(f"invalid --tx-gas-limit: {self.tx_gas_limit}")
+            raise DolmosException(f"invalid {option}: {self.tx_gas_limit}")
 
         self.has_state_gas = self.schedule.cost_per_state_byte > 0
         reservoir = self.tx_gas_limit - self.schedule.tx_max_gas_limit
-        if self.has_state_gas and self.schedule.tx_max_gas_limit and reservoir > 0:
+        has_reservoir = self.schedule.tx_max_gas_limit and reservoir > 0
+        if self.has_state_gas and has_reservoir and not setup:
             warn(
                 f"gas: each transaction has a state gas reservoir of {reservoir}, which"
                 " pays for new storage slots, accounts and code whatever the gas of a"

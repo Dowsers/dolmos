@@ -33,6 +33,15 @@ All notable changes to dolmos are documented here. The format follows
     persists
   - needs `--gas-model symbolic`, the default
 
+- `--setup-gas-limit`: the gas of `setUp()` and of the deployment of the test
+  contract with `--gas-model metered`. `--tx-gas-limit` now only applies to the
+  tests, so that a test can run without a state gas reservoir after a setup that
+  deploys contracts, which takes one from Amsterdam.
+- [benchmarks/glamsterdam](benchmarks/glamsterdam/README.md): published contracts
+  (OpenZeppelin `MinimalForwarder`, Safe, the Optimism `L1CrossDomainMessenger`, the
+  ERC-4337 `EntryPoint`, the Uniswap V2 factory), each with a property that dolmos
+  proves under Osaka and refutes under Amsterdam, and controls that hold under both.
+
 ### Changed
 
 - `--gas-model metered`: a frame whose gas is symbolic makes one out-of-gas path

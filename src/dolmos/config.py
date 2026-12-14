@@ -414,8 +414,15 @@ class Config:
     )
 
     tx_gas_limit: int = arg(
-        help="gas given to each transaction with --gas-model metered (the default is foundry's gas_limit). "
-        "From amsterdam, the gas above 2**24 goes to the state gas reservoir",
+        help="gas given to each test, as a transaction, with --gas-model metered (the default is foundry's "
+        "gas_limit). From amsterdam, the gas above 2**24 goes to the state gas reservoir",
+        global_default=2**30,
+        metavar="GAS",
+    )
+
+    setup_gas_limit: int = arg(
+        help="gas given to setUp() and to the deployment of the test contract with --gas-model metered, "
+        "whatever --tx-gas-limit is: from amsterdam, deploying contracts takes a state gas reservoir",
         global_default=2**30,
         metavar="GAS",
     )
