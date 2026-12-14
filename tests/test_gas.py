@@ -51,6 +51,7 @@ from dolmos.utils import EVM
 
 THIS = 0xAAAA
 OTHER = 0xBBBB
+DELEGATE = 0xDDDD
 SENDER = 0xCCCC
 LIMIT = 1_000_000
 
@@ -412,6 +413,91 @@ def test_call_to_precompile(fun_info):
     out = run(call(4, push(14)) + "00", fun_info)
     assert top(out) == 0
     assert used(out) == 7 * 3 + 100 + 14
+
+
+def test_precompile_costs(fun_info):
+    # MODEXP with no input: its minimum, 500 from Osaka (EIP-7883)
+    out = run(call(5, push(500, 2)) + "00", fun_info)
+    assert top(out) == 1
+    assert used(out) == 7 * 3 + 100 + 500
+
+    # P256VERIFY (EIP-7951): 6900, and one less is not enough
+    for gas, success in ((6900, 1), (6899, 0)):
+        out = run(call(0x100, push(gas, 2)) + "00", fun_info, concrete_precompiles=True)
+        assert top(out) == success
+        assert used(out) == 7 * 3 + 100 + gas
+
+    # BLS12-381 G1ADD (EIP-2537) with no input: 375, and it fails
+    out = run(call(0x0B, push(1000, 2)) + "00", fun_info, concrete_precompiles=True)
+    assert top(out) == 0
+    assert used(out) == 7 * 3 + 100 + 1000
+
+
+def test_concrete_ecrecover(fun_info):
+    words = (
+        0x456E9AEA5E197A1F1AF7A3E85A3212FA4049A3BA34C2289B4C860FC0B0C64EF3,
+        28,
+        0x9242685BF161793CC25603C231BC2F568EB630EA16AA137D2664AC8038825608,
+        0x4F8AE3BD7535248D0BD448298CC2E2071E56992D0774DC340C368AE950852ADA,
+    )
+    code = "".join(push(w, 32) + push(32 * i) + "52" for i, w in enumerate(words))
+    # CALL(0xffff, 1, 0, 0, 0x80, 0x80, 0x20); MLOAD(0x80)
+    code += "60206080608060006000600161fffff150" + "60805100"
+    out = run(code, fun_info, concrete_precompiles=True)
+    assert top(out) == 0x7156526FBD7A3C72969B54F64E42C10FBB768C8A
+
+    # by default the signer is symbolic
+    out = run(code, fun_info)
+    assert not out.st.stack[-1].is_concrete
+
+
+def test_callcode_without_the_balance(fun_info):
+    # the balance is 100: the call is not made, and there is no path where it is
+    code = call(OTHER, push(0), value=101, opcode="f2") + "00"
+    out = run(code, fun_info, extra_code={OTHER: "00"})
+    assert top(out) == 0
+
+    out = run(call(OTHER, push(0), value=100, opcode="f2") + "00", fun_info)
+    assert top(out) == 1
+
+
+def test_delegated_account(fun_info):
+    # OTHER delegates to DELEGATE (EIP-7702): a call to it runs the code of DELEGATE,
+    # and pays for the access to both accounts
+    designator = f"ef0100{DELEGATE:040x}"
+    for delegate_code, success in (("00", 1), ("60006000fd", 0)):
+        out = run(
+            call(OTHER, push(100)) + "00",
+            fun_info,
+            extra_code={OTHER: designator, DELEGATE: delegate_code},
+        )
+        assert top(out) == success
+        assert used(out) == 7 * 3 + 2600 + 2600 + (0 if success else 6)
+
+    # the code runs as the account that delegates: ADDRESS is OTHER, or INVALID
+    as_other = f"30{push(OTHER, 2)}14600957fe5b00"
+    out = run(
+        call(OTHER, push(100)) + "00",
+        fun_info,
+        extra_code={OTHER: designator, DELEGATE: as_other},
+    )
+    assert top(out) == 1
+
+    # before Prague, the designator is code: it starts with an invalid opcode
+    out = run(
+        call(OTHER, push(100)) + "00",
+        fun_info,
+        "cancun",
+        extra_code={OTHER: designator, DELEGATE: "00"},
+    )
+    assert top(out) == 0
+
+
+def test_invalid_opcode_0xef(fun_info):
+    # the callee halts on 0xEF: the call fails and its gas is spent
+    out = run(call(OTHER, push(100)) + "00", fun_info, extra_code={OTHER: "ef"})
+    assert top(out) == 0
+    assert used(out) == 7 * 3 + 2600 + 100
 
 
 def test_staticcall_and_delegatecall(fun_info):
