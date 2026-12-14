@@ -97,7 +97,9 @@ exists: nothing is paid for it, and the gas set aside for the creation is spent.
 
 Whether a guard based on `gasleft()` still protects a call after Amsterdam therefore
 depends on the reservoir: check both `--tx-gas-limit 16777216` (no reservoir) and
-the default.
+the default. With the default, the reservoir pays for the state that a call creates
+whatever the gas of the call, so a call that lacks gas under the new costs does not
+fail: dolmos prints a warning when the transactions have a reservoir.
 
 ## Symbolic amounts
 

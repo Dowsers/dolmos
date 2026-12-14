@@ -1625,7 +1625,8 @@ class Exec:  # an execution path
         )
 
     def advance(self, pc: int | None = None) -> None:
-        next_pc = pc or self.insn.next_pc
+        # 0 is a valid pc: a jump can land on a JUMPDEST at the start of the code
+        next_pc = self.insn.next_pc if pc is None else pc
         self.pc = next_pc
         self.insn = self.pgm.decode_instruction(next_pc)
 
@@ -2575,6 +2576,9 @@ class SEVM:
         # gas: not measured by default (gasleft() is a fresh symbolic value)
         metered = self.options.gas_model == "metered"
         self.gas: GasModel | None = GasModel(self) if metered else None
+        # a jump lands after its JUMPDEST, which does nothing; with a metered gas it
+        # lands on it, so that it is charged as any instruction
+        self.jumpdest_skip: int = 0 if metered else 1
 
         # --gas-tracking: what depends on the gas in the contracts under test. It
         # relies on the gasleft() readings being symbols, so not with a metered gas.
@@ -3877,7 +3881,7 @@ class SEVM:
             else:
                 new_ex_true = ex
                 new_ex_true.path.append(cond_true, branching=True)
-                new_ex_true.advance(pc=target + 1)
+                new_ex_true.advance(pc=target + self.jumpdest_skip)
 
         if follow_false:
             new_ex_false = ex
@@ -4065,7 +4069,7 @@ class SEVM:
             call_sequence=ex.call_sequence,
         )
         if direction:
-            gen_ex.advance(pc=target + 1)
+            gen_ex.advance(pc=target + self.jumpdest_skip)
         else:
             gen_ex.advance()
 
@@ -4500,8 +4504,9 @@ class SEVM:
                         if target not in ex.pgm.valid_jumpdests():
                             raise InvalidJumpDestError(target)
 
-                        # we just validated that this is indeed a JUMPDEST so we can safely skip it
-                        ex.advance(pc=target + 1)
+                        # we just validated that this is indeed a JUMPDEST: it is skipped, unless it
+                        # has to be charged (see jumpdest_skip)
+                        ex.advance(pc=target + self.jumpdest_skip)
                         next_ex = ex
 
                     # otherwise, create a new execution for feasible targets
@@ -4534,8 +4539,9 @@ class SEVM:
                         if target not in ex.pgm.valid_jumpdests():
                             raise InvalidJumpDestError(target)
 
-                        # we just validated that this is indeed a JUMPDEST so we can safely skip it
-                        ex.advance(pc=target + 1)
+                        # we just validated that this is indeed a JUMPDEST: it is skipped, unless it
+                        # has to be charged (see jumpdest_skip)
+                        ex.advance(pc=target + self.jumpdest_skip)
                         next_ex = ex
                         continue
 

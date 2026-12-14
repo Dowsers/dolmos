@@ -51,6 +51,13 @@ All notable changes to dolmos are documented here. The format follows
 - `--gas-model metered`: when the gas of a creation is symbolic and may not cover
   the deposit of its code, the path splits, and the failure of the creation is
   explored. It was assumed to succeed, with a warning.
+- `--gas-model metered`: a `JUMP`, or a `JUMPI` whose condition is concrete, pays for
+  the `JUMPDEST` where it lands. The gas of a path was one short per jump taken.
+- `--gas-model metered`: the address of a created account is warm after `CREATE` or
+  `CREATE2` (EIP-2929). The first call to a contract that was just created, such as
+  the initialization of a proxy by its factory, was charged a cold access.
+- `--gas-model metered`, Amsterdam: a warning tells when the transactions have a
+  state gas reservoir, which is the case with the default `--tx-gas-limit`.
 - `--gas-model metered`: a `CREATE`, a `SELFDESTRUCT` or a `CALL` with value whose
   account has no balance yet no longer stops the path with `Z3 expression expected`.
   It happened as soon as the balance of the account had never been written.

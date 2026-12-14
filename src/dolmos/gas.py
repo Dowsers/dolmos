@@ -514,6 +514,15 @@ class GasModel:
             raise DolmosException(f"invalid --tx-gas-limit: {self.tx_gas_limit}")
 
         self.has_state_gas = self.schedule.cost_per_state_byte > 0
+        reservoir = self.tx_gas_limit - self.schedule.tx_max_gas_limit
+        if self.has_state_gas and self.schedule.tx_max_gas_limit and reservoir > 0:
+            warn(
+                f"gas: each transaction has a state gas reservoir of {reservoir}, which"
+                " pays for new storage slots, accounts and code whatever the gas of a"
+                " call: a call that lacks gas for them only shows with"
+                f" --tx-gas-limit {self.schedule.tx_max_gas_limit} or less",
+                allow_duplicate=False,
+            )
         self.eip3860 = is_at_least(evm_version, "shanghai")  # initcode cost
         self.eip3651 = is_at_least(evm_version, "shanghai")  # warm coinbase
         self.eip7883 = is_at_least(evm_version, "osaka")  # MODEXP minimum cost
@@ -613,7 +622,8 @@ class GasModel:
             return
         pending = meter.pending
         meter.pending = None
-        meter.left = add(meter.left, pending.forwarded)
+        # what was set aside for the callee comes back, with the stipend
+        meter.left = add(meter.left, add(pending.forwarded, pending.stipend))
         self.refill(meter, pending.state)
 
     def consume_pending(self, ex) -> None:
@@ -1141,6 +1151,10 @@ class GasModel:
         pending = meter.pending
         if pending is None or pending.start is None:
             raise DolmosException("gas: no pending creation")
+
+        # the address is accessed, whether or not the creation succeeds (EIP-2929)
+        if not any(eq(known, address) for known in meter.warm_addresses):
+            meter.warm_addresses += (address,)
 
         state_cost = NO_GAS
         if self.has_state_gas and not collision:
