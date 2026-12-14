@@ -20,6 +20,7 @@ from z3 import (
 
 from dolmos.__main__ import mk_block, mk_solver
 from dolmos.bytevec import ByteVec
+from dolmos.calldata import FunctionInfo
 from dolmos.config import ConfigSource, default_config
 from dolmos.exceptions import DolmosException, OutOfGasError
 from dolmos.gas import (
@@ -896,6 +897,24 @@ def test_account_without_balance(code, fun_info):
     assert outs
     for out in outs:
         assert not out.context.is_stuck()
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [("check_x", 1000), ("setUp", 2000), ("setUpSymbolic", 2000), (None, 2000)],
+)
+def test_setup_gas_limit(name, expected):
+    # setUp() and the deployment of the test contract (no name) have their own gas
+    args = default_config().with_overrides(
+        ConfigSource.command_line,
+        gas_model="metered",
+        tx_gas_limit=1000,
+        setup_gas_limit=2000,
+    )
+    fun_info = (
+        FunctionInfo("T", name, f"{name}()", "00000000") if name else FunctionInfo()
+    )
+    assert SEVM(args, fun_info).gas.tx_gas_limit == expected
 
 
 def test_jump_to_the_start_of_the_code(fun_info):
