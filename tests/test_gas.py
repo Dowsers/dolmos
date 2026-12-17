@@ -433,6 +433,42 @@ def test_precompile_costs(fun_info):
     assert used(out) == 7 * 3 + 100 + 1000
 
 
+def test_bep736_precompile_costs(fun_info):
+    # --chain-precompiles bsc-hooke: warm, and a fixed cost whatever the input (BEP-736)
+    for to, cost in ((0x71, 9000), (0x72, 30000)):
+        for gas, success in ((cost, 1), (cost - 1, 0)):
+            code = call(to, push(gas, 2), opcode="fa") + "00"
+            out = run(code, fun_info, chain_precompiles="bsc-hooke")
+            assert top(out) == success
+            assert used(out) == 6 * 3 + 100 + gas
+
+    # --gas-params changes the cost
+    code = call(0x71, push(12000, 2), opcode="fa") + "00"
+    params = "mldsa65_verify=12000"
+    out = run(code, fun_info, chain_precompiles="bsc-hooke", gas_params=params)
+    assert top(out) == 1
+    assert used(out) == 6 * 3 + 100 + 12000
+
+    # without it, as on Ethereum: a cold account without code, which costs nothing
+    out = run(call(0x71, push(9000, 2), opcode="fa") + "00", fun_info)
+    assert top(out) == 1
+    assert used(out) == 6 * 3 + 2600
+
+
+def test_value_to_bep736_precompile(fun_info):
+    # the precompile exists (EIP-161): the value does not create an account, and the
+    # call gets the gas that it forwards, the stipend, and gives back what is left
+    code = call(0x71, push(9000, 2), value=1) + "00"
+    out = run(code, fun_info, chain_precompiles="bsc-hooke")
+    assert top(out) == 1
+    assert used(out) == 7 * 3 + 100 + 9000 + 9000 - (9000 + 2300 - 9000)
+
+    # without --chain-precompiles: a new account, cold, and nothing to pay in the call
+    out = run(code, fun_info)
+    assert top(out) == 1
+    assert used(out) == 7 * 3 + 2600 + 9000 + 25000 - 2300
+
+
 def test_concrete_ecrecover(fun_info):
     words = (
         0x456E9AEA5E197A1F1AF7A3E85A3212FA4049A3BA34C2289B4C860FC0B0C64EF3,
