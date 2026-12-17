@@ -7,6 +7,8 @@ All notable changes to dolmos are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-17
+
 ### Added
 
 - `--gas-tracking`: reports what depends on the gas in the contracts under test, to
@@ -92,6 +94,10 @@ All notable changes to dolmos are documented here. The format follows
 
 ### Changed
 
+- `--gas-model metered`: `--tx-gas-limit` no longer applies to `setUp()` and to the
+  deployment of the test contract, which get `--setup-gas-limit` (default `2**30`).
+  A run that lowers `--tx-gas-limit`, e.g. to test without a state gas reservoir,
+  now gives `setUp()` the default unless `--setup-gas-limit` is set too.
 - `--gas-model metered`: a frame whose gas is symbolic makes one out-of-gas path
   instead of one per instruction where it may run out of gas. The path is created
   when the frame ends, and its condition is that the frame lacked gas for one of its
@@ -447,7 +453,8 @@ First release of dolmos.
   `forge build`, since it rewrites `new C()` into unsupported `vm.deployCode`
   calls
 
-[Unreleased]: https://github.com/Dowsers/dolmos/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Dowsers/dolmos/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Dowsers/dolmos/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Dowsers/dolmos/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Dowsers/dolmos/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Dowsers/dolmos/compare/v0.2.0...v0.3.0
