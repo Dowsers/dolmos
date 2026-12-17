@@ -7,6 +7,15 @@ All notable changes to dolmos are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-17
+
+### Fixed
+
+- `--concrete-precompiles`: a call to the alt_bn128 pairing or to a BLS12-381
+  precompile (EIP-2537) whose input has a wrong length fails, as on a node, also
+  without the optional `py_ecc` package. Without it, the precompile stayed symbolic,
+  so that such a call could succeed, e.g. `G1ADD` with an empty input.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added
@@ -453,7 +462,8 @@ First release of dolmos.
   `forge build`, since it rewrites `new C()` into unsupported `vm.deployCode`
   calls
 
-[Unreleased]: https://github.com/Dowsers/dolmos/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/Dowsers/dolmos/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/Dowsers/dolmos/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Dowsers/dolmos/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Dowsers/dolmos/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Dowsers/dolmos/compare/v0.3.0...v0.4.0
