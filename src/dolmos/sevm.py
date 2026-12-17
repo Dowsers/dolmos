@@ -21,7 +21,7 @@ from typing import (
 import xxhash
 from eth_hash.auto import keccak
 
-from dolmos import concrete_precompiles, lasso, precompiles
+from dolmos import bep736, concrete_precompiles, lasso, precompiles
 from dolmos.bitvec import ONE, ZERO, is_power_of_two
 from dolmos.bitvec import DolmosBitVec as BV
 from dolmos.bitvec import DolmosBool as Bool
@@ -2630,6 +2630,11 @@ class SEVM:
         self.eip7708 = amsterdam
         self.eip8246 = amsterdam
 
+        # --chain-precompiles: the precompiles of another chain, by address
+        self.chain_precompiles = bep736.chain_precompiles(
+            self.options.chain_precompiles
+        )
+
         # gas: not measured by default (gasleft() is a fresh symbolic value)
         metered = self.options.gas_model == "metered"
         self.gas: GasModel | None = GasModel(self) if metered else None
@@ -2669,16 +2674,26 @@ class SEVM:
         if not self.options.concrete_precompiles or not to.is_concrete:
             return None
         address = int(to)
-        if not (0 < address <= 0x11 or address == 0x100):
+        verifier = self.chain_precompiles.get(address)
+        if verifier is None and not (0 < address <= 0x11 or address == 0x100):
             return None
         data = arg.unwrap() if len(arg) else b""
         if not isinstance(data, bytes):
             return None
+        if verifier is not None:
+            output = bep736.evaluate(verifier, data)
+            return None if output is None else (ONE, ByteVec(output))
         result = concrete_precompiles.evaluate(address, data)
         if result is None:
             return None
         success, output = result
         return (ONE if success else ZERO), ByteVec(output)
+
+    def chain_precompile(self, to: BV) -> bep736.Verifier | None:
+        """the precompile of --chain-precompiles at this address, if any"""
+        if not self.chain_precompiles or not to.is_concrete:
+            return None
+        return self.chain_precompiles.get(int(to))
 
     def delegate(self, ex: Exec, account: Address) -> Address | None:
         """the account that `account` delegates to, from Prague (EIP-7702)"""
@@ -3509,6 +3524,13 @@ class SEVM:
                 )
                 ret = ByteVec(f_point_evaluation(wrapped))
 
+            # --chain-precompiles: the post-quantum signature verifiers of BSC
+            # (BEP-736). The call does not fail; it returns 1 for a valid signature,
+            # 0 otherwise, and 0 for an input of the wrong length.
+            elif (verifier := self.chain_precompile(to)) is not None:
+                exit_code = ONE
+                ret = bep736.symbolic(verifier, arg)
+
             # svm cheat code
             elif to == svm_cheat_code.address:
                 exit_code = ONE
@@ -3608,6 +3630,8 @@ class SEVM:
         if (
             # precompile
             (to.is_concrete and int(to) in range(1, 11))
+            # --chain-precompiles: it runs in place of any code at its address
+            or self.chain_precompile(to) is not None
             # cheatcode calls
             or to in CHEATCODE_ADDRESSES
             # non-existing contract call

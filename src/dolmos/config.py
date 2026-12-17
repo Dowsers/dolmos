@@ -541,9 +541,20 @@ class Config:
 
     concrete_precompiles: bool = arg(
         help="compute the result of a precompile when its input is concrete, in place of a symbolic "
-        "value: ecrecover, the alt_bn128 and BLS12-381 curves, BLAKE2F, point evaluation, P256VERIFY. "
-        "The curves need the py_ecc package",
+        "value: ecrecover, the alt_bn128 and BLS12-381 curves, BLAKE2F, point evaluation, P256VERIFY, "
+        "and the post-quantum verifiers of --chain-precompiles bsc-hooke. The curves need the py_ecc "
+        "package, ML-DSA-65 the dilithium-py package and SLH-DSA-SHA2-128s the slh-dsa package",
         global_default=False,
+    )
+
+    chain_precompiles: str = arg(
+        help="add the precompiles of another chain to those of the EVM version. bsc-hooke: the "
+        "post-quantum signature verifiers of BSC from the Hooke hard fork (BEP-736), ML-DSA-65 at 0x71 "
+        "and SLH-DSA-SHA2-128s at 0x72. Nothing else of the chain is modeled. Without it, as on "
+        "Ethereum, a call to those addresses goes to an account without code: it succeeds and "
+        "returns nothing",
+        global_default="none",
+        choices=["none", "bsc-hooke"],
     )
 
     code_size_limit: int = arg(

@@ -26,7 +26,7 @@ See docs/gas.md for what is modeled, and what is not.
 
 from dataclasses import dataclass, fields, replace
 
-from dolmos import concrete_precompiles
+from dolmos import bep736, concrete_precompiles
 from dolmos.bitvec import ZERO
 from dolmos.bitvec import DolmosBitVec as BV
 from dolmos.bytevec import ByteVec
@@ -129,6 +129,11 @@ class GasSchedule:
     # (EIP-8037, with the limit of EIP-7825); 0 when there is no reservoir
     tx_max_gas_limit: int = 0
 
+    # the post-quantum signature verifiers of BSC (BEP-736), with
+    # --chain-precompiles bsc-hooke: a fixed cost per call
+    mldsa65_verify: int = 9000
+    slhdsa_sha2_128s_verify: int = 30000
+
     @property
     def state_storage_set(self) -> int:
         return self.state_bytes_per_storage_set * self.cost_per_state_byte
@@ -230,7 +235,8 @@ for _opcode in range(EVM.PUSH1, EVM.SWAP16 + 1):  # PUSH1..PUSH32, DUP1..16, SWA
 FRAME_ENDS = frozenset((EVM.STOP, EVM.RETURN, EVM.REVERT, EVM.SELFDESTRUCT))
 
 # precompiles whose address is warm from the start of the transaction (EIP-2929):
-# 0x01..0x11 (up to the BLS12-381 precompiles of Prague) and P256VERIFY (Osaka)
+# 0x01..0x11 (up to the BLS12-381 precompiles of Prague) and P256VERIFY (Osaka).
+# --chain-precompiles adds those of another chain (GasModel.precompile_addresses).
 PRECOMPILE_ADDRESSES = tuple(range(1, 0x12)) + (0x100,)
 
 
@@ -533,6 +539,12 @@ class GasModel:
         self.eip3651 = is_at_least(evm_version, "shanghai")  # warm coinbase
         self.eip7883 = is_at_least(evm_version, "osaka")  # MODEXP minimum cost
 
+        # --chain-precompiles: the precompiles of another chain, warm as the others
+        self.chain_precompiles = bep736.chain_precompiles(options.chain_precompiles)
+        self.precompile_addresses: tuple[int, ...] = PRECOMPILE_ADDRESSES + tuple(
+            self.chain_precompiles
+        )
+
     #
     # frames
     #
@@ -551,7 +563,7 @@ class GasModel:
         meter = GasMeter(amount(left), amount(total - left))
 
         message = ex.message()
-        warm = [con_addr(n) for n in PRECOMPILE_ADDRESSES]
+        warm = [con_addr(n) for n in self.precompile_addresses]
         accounts = [message.origin, message.caller, message.target]
         if self.eip3651:
             accounts.append(ex.block.coinbase)
@@ -685,6 +697,11 @@ class GasModel:
             return 0
         address = int(to)
         num_words = words(len(arg))
+
+        # --chain-precompiles: a fixed cost, whatever the input
+        verifier = self.chain_precompiles.get(address)
+        if verifier is not None:
+            return getattr(self.schedule, verifier.gas_param)
 
         # the exact cost, when the input is concrete
         data = arg.unwrap() if len(arg) else b""
@@ -899,7 +916,7 @@ class GasModel:
         for known in ex.code:
             if eq(known, account):
                 return False
-        if is_bv_value(account) and account.as_long() in PRECOMPILE_ADDRESSES:
+        if is_bv_value(account) and account.as_long() in self.precompile_addresses:
             return False
         if ex.nonce_of(account) != 0:
             return False

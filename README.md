@@ -22,6 +22,9 @@ instructions and calls according to the gas schedule of the fork, including the 
 see [docs/gas.md](https://github.com/Dowsers/dolmos/blob/main/docs/gas.md). `--gas-tracking` reports what depends on the gas in the contracts under test:
 see [docs/gas-tracking.md](https://github.com/Dowsers/dolmos/blob/main/docs/gas-tracking.md), and `--call-failure` explores the failure of their calls, as if the callee ran out of gas:
 see [docs/call-failure.md](https://github.com/Dowsers/dolmos/blob/main/docs/call-failure.md).
+`--chain-precompiles bsc-hooke` adds the post-quantum signature verifiers of BSC
+(BEP-736, Hooke hard fork), ML-DSA-65 and SLH-DSA-SHA2-128s: see
+[docs/bsc-hooke.md](https://github.com/Dowsers/dolmos/blob/main/docs/bsc-hooke.md).
 Without any property, `--entropy-search` finds the reachable state where the fewest
 functions can still be called, with the most restricted inputs: see
 [docs/entropy-search.md](https://github.com/Dowsers/dolmos/blob/main/docs/entropy-search.md).

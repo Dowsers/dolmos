@@ -61,9 +61,13 @@ dolmos = "dolmos.__main__:main"
 #   pip install -e ".[dev]"
 # (see CONTRIBUTING.md for more details)
 [project.optional-dependencies]
-# the alt_bn128 and BLS12-381 curves of --concrete-precompiles
+# --concrete-precompiles: the alt_bn128 and BLS12-381 curves (py_ecc), and the
+# post-quantum signature verifiers of --chain-precompiles bsc-hooke, ML-DSA-65
+# (dilithium-py) and SLH-DSA-SHA2-128s (slh-dsa)
 precompiles = [
     "py_ecc>=8.0.0",
+    "dilithium-py>=1.5.1",
+    "slh-dsa>=0.2.5",
 ]
 dev = [
     "pre-commit>=4.0.1",

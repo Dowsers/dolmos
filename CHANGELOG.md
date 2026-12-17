@@ -7,6 +7,26 @@ All notable changes to dolmos are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `--chain-precompiles bsc-hooke`: the post-quantum signature verification
+  precompiles of BSC (BEP-736, Hooke hard fork), `MLDSA65VERIFY` (ML-DSA-65) at `0x71`
+  and `SLHDSASHA2128SVERIFY` (SLH-DSA-SHA2-128s) at `0x72`. See
+  [docs/bsc-hooke.md](docs/bsc-hooke.md)
+  - a call does not fail and returns one word: 1 for a valid signature, 0 otherwise,
+    and 0 for an input of the wrong length; it runs in place of any code at the
+    address
+  - on a symbolic input, the verdict is an uninterpreted function of the key, the
+    message and the signature; with `--concrete-precompiles`, a concrete input is
+    verified with the optional dilithium-py and slh-dsa packages, now in the
+    `precompiles` extra
+  - with `--gas-model metered`, the addresses are warm and a call costs 9000 or 30000,
+    the `mldsa65_verify` and `slhdsa_sha2_128s_verify` fields of `--gas-params`
+  - without the option, as on Ethereum, the addresses are accounts without code: a
+    contract that checks the result rejects every signature, so that its tests pass
+    for want of an accepted one
+  - regression tests on the ERC-4337 account of the BNB Chain post-quantum wallet demo
+
 ## [0.6.1] - 2026-12-17
 
 ### Fixed

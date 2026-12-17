@@ -138,6 +138,10 @@ input. A call whose input is symbolic is not affected.
 The pairing curves need the `py_ecc` package (`pip install dolmos[precompiles]`);
 without it they stay symbolic. `py_ecc` is slow: a pairing takes seconds.
 
+With `--chain-precompiles bsc-hooke`, the post-quantum signature verifiers of BSC
+(BEP-736) are warm as the others, and cost 9000 (ML-DSA-65, `0x71`) and 30000
+(SLH-DSA-SHA2-128s, `0x72`) whatever the input: see [bsc-hooke.md](bsc-hooke.md).
+
 ## What is not modeled
 
 - **Validation.** The schedule of Amsterdam is checked against the state tests of
