@@ -56,7 +56,9 @@ jobs:
 
       - name: Install dolmos and its dependencies
         run: |
-          uv sync --extra dev
+          # precompiles: py_ecc, for the tests of the curves of --concrete-precompiles,
+          # skipped without it (their behavior without py_ecc is tested apart)
+          uv sync --extra dev --extra precompiles
 
       - name: Write dolmos.toml
         shell: bash
