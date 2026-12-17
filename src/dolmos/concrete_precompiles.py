@@ -601,6 +601,11 @@ def _p256verify(data: bytes) -> bytes:
 
 
 def _bn254(address: int, data: bytes) -> tuple[bool, bytes]:
+    # the input of a pairing is made of whole pairs: a call with another length fails,
+    # which is known without py_ecc
+    if address == 0x08 and len(data) % 192:
+        raise Invalid
+
     from py_ecc.optimized_bn128 import (
         FQ,
         FQ2,
@@ -656,8 +661,6 @@ def _bn254(address: int, data: bytes) -> tuple[bool, bytes]:
         scalar = int.from_bytes(data[64:], "big")
         return True, encode(multiply(g1(data[:64]), scalar))
 
-    if len(data) % 192:
-        raise Invalid
     result = FQ12.one()
     for offset in range(0, len(data), 192):
         p1 = g1(data[offset : offset + 64])
@@ -726,7 +729,25 @@ def _msm_cost(pairs: int, multiplication: int, discounts: list[int]) -> int:
     return pairs * multiplication * discount // 1000
 
 
+# the valid lengths of the input of each BLS12-381 precompile (EIP-2537): a point of
+# G1 is 128 bytes, of G2 256, a scalar 32, an element of Fp 64 and of Fp2 128
+BLS12_381_LENGTHS = {
+    0x0B: lambda size: size == 2 * 128,  # G1ADD
+    0x0C: lambda size: size > 0 and size % (128 + 32) == 0,  # G1MSM
+    0x0D: lambda size: size == 2 * 256,  # G2ADD
+    0x0E: lambda size: size > 0 and size % (256 + 32) == 0,  # G2MSM
+    0x0F: lambda size: size > 0 and size % (128 + 256) == 0,  # PAIRING_CHECK
+    0x10: lambda size: size == 64,  # MAP_FP_TO_G1
+    0x11: lambda size: size == 128,  # MAP_FP2_TO_G2
+}
+
+
 def _bls12_381(address: int, data: bytes) -> tuple[bool, bytes]:
+    # a call whose input has a wrong length fails, which is known without py_ecc
+    size = len(data)
+    if not BLS12_381_LENGTHS[address](size):
+        raise Invalid
+
     from py_ecc.bls.hash_to_curve import clear_cofactor_G1, clear_cofactor_G2
     from py_ecc.optimized_bls12_381 import (
         FQ,
@@ -794,22 +815,15 @@ def _bls12_381(address: int, data: bytes) -> tuple[bool, bytes]:
         coefficients = [*x.coeffs, *y.coeffs]
         return b"".join(int(c).to_bytes(64, "big") for c in coefficients)
 
-    size = len(data)
     if address == 0x0B:
-        if size != 256:
-            raise Invalid
         return True, encode_g1(add(g1(data[:128], False), g1(data[128:], False)))
     if address == 0x0D:
-        if size != 512:
-            raise Invalid
         return True, encode_g2(add(g2(data[:256], False), g2(data[256:], False)))
     if address in (0x0C, 0x0E):
         point_size = 128 if address == 0x0C else 256
         decode, encode, zero = (
             (g1, encode_g1, Z1) if address == 0x0C else (g2, encode_g2, Z2)
         )
-        if size == 0 or size % (point_size + 32):
-            raise Invalid
         result = zero
         for offset in range(0, size, point_size + 32):
             point = decode(data[offset : offset + point_size], True)
@@ -817,8 +831,6 @@ def _bls12_381(address: int, data: bytes) -> tuple[bool, bytes]:
             result = add(result, multiply(point, int.from_bytes(scalar, "big")))
         return True, encode(result)
     if address == 0x0F:
-        if size == 0 or size % 384:
-            raise Invalid
         product = FQ12.one()
         for offset in range(0, size, 384):
             p1 = g1(data[offset : offset + 128], True)
@@ -828,12 +840,8 @@ def _bls12_381(address: int, data: bytes) -> tuple[bool, bytes]:
         ok = final_exponentiate(product) == FQ12.one()
         return True, int(ok).to_bytes(32, "big")
     if address == 0x10:
-        if size != 64:
-            raise Invalid
         point = iso_map_G1(*optimized_swu_G1(FQ(fp(data))))
         return True, encode_g1(clear_cofactor_G1(point))
-    if size != 128:
-        raise Invalid
     element = FQ2([fp(data[:64]), fp(data[64:])])
     point = iso_map_G2(*optimized_swu_G2(element))
     return True, encode_g2(clear_cofactor_G2(point))
