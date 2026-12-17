@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0
 
 import hashlib
+import sys
 
 import pytest
 
@@ -177,6 +178,46 @@ def test_bls12_381():
     assert cp.cost(0x0C, bytes(320)) == 2 * 12000 * 949 // 1000
     assert cp.cost(0x0E, bytes(288)) == 22500
     assert cp.cost(0x0F, bytes(768)) == 37700 + 2 * 32600
+
+
+@pytest.fixture
+def without_py_ecc(monkeypatch):
+    """py_ecc is not installed: importing it fails, as in the CI"""
+    for name in list(sys.modules):
+        if name == "py_ecc" or name.startswith("py_ecc."):
+            monkeypatch.setitem(sys.modules, name, None)
+    monkeypatch.setitem(sys.modules, "py_ecc", None)
+
+
+@pytest.mark.parametrize(
+    "address, size",
+    [
+        (0x08, 191),  # alt_bn128 pairing: whole pairs of 192 bytes
+        (0x08, 193),
+        (0x0B, 0),  # G1ADD: 256 bytes
+        (0x0B, 255),
+        (0x0C, 0),  # G1MSM: pairs of 160 bytes, at least one
+        (0x0C, 161),
+        (0x0D, 256),  # G2ADD: 512 bytes
+        (0x0E, 289),  # G2MSM: pairs of 288 bytes
+        (0x0F, 0),  # PAIRING_CHECK: pairs of 384 bytes, at least one
+        (0x0F, 383),
+        (0x10, 63),  # MAP_FP_TO_G1: 64 bytes
+        (0x11, 64),  # MAP_FP2_TO_G2: 128 bytes
+    ],
+)
+def test_wrong_length_fails_without_py_ecc(without_py_ecc, address, size):
+    # the length alone makes the call fail: no curve is needed to know it
+    assert cp.evaluate(address, bytes(size)) == (False, b"")
+
+
+@pytest.mark.parametrize(
+    "address, size",
+    [(0x06, 0), (0x08, 0), (0x08, 192), (0x0B, 256), (0x0C, 160), (0x0F, 384)],
+)
+def test_valid_length_is_unknown_without_py_ecc(without_py_ecc, address, size):
+    # the result needs the curves: the precompile stays symbolic
+    assert cp.evaluate(address, bytes(size)) is None
 
 
 def test_not_a_precompile():
